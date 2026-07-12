@@ -440,7 +440,8 @@ extern "C" {
         GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
         GGML_TYPE_TURBO5_0 = 51, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_TURBO6_0 = 52, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_COUNT   = 53,
+        GGML_TYPE_Q6_0    = 53, // beellama-style Q6 KV cache: legacy block-32 quant (ggml_half d + 2-bit qh + 4-bit qs)
+        GGML_TYPE_COUNT   = 54,
     };
 
     // precision
