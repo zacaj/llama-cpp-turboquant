@@ -441,7 +441,10 @@ extern "C" {
         GGML_TYPE_TURBO5_0 = 51, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_TURBO6_0 = 52, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_Q6_0    = 53, // beellama-style Q6 KV cache: legacy block-32 quant (ggml_half d + 2-bit qh + 4-bit qs)
-        GGML_TYPE_COUNT   = 54,
+        // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
+        // slots above upstream types; type_traits is sized to COUNT (143) with 54..141 unused.
+        GGML_TYPE_Q2_0_G128 = 142,
+        GGML_TYPE_COUNT   = 143,
     };
 
     // precision
@@ -489,6 +492,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_CR   = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q2_0_G128 = 128, // except 1d tensors (Prism-private group-128 Q2_0)
     };
 
     // available tensor operations:
