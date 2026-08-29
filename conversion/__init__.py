@@ -126,6 +126,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "JinaBertForMaskedLM": "bert",
     "JinaBertModel": "bert",
     "JinaEmbeddingsV5Model": "bert",
+    "K2HorizonForCausalLM": "k2_horizon",
     "KORMoForCausalLM": "qwen",
     "KimiK25ForConditionalGeneration": "deepseek",
     "KimiLinearForCausalLM": "kimi_linear",
