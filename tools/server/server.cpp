@@ -4,6 +4,7 @@
 #include "server-models.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
+#include "server-reqlog.h"
 #include "server-tools.h"
 
 #include "arg.h"
@@ -761,6 +762,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
 //
 
 static int server_run(common_params & params, int argc, char ** argv, server_role & role, const server_run_opts & opts) {
+    server_reqlog::get().argc = argc;
+    server_reqlog::get().argv = argv;
+
     common_models_handler models_handler;
 
     // -hf may name a preset repo, which makes this a router: settle that before deciding the role
