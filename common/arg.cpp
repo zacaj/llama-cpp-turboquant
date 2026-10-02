@@ -4239,6 +4239,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_min_adaptive = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-adaptive-mode"}, "{heuristic,tps}",
+        string_format("draft-mtp-adaptive depth controller: 'heuristic' climbs/drops on acceptance streaks, "
+                      "'tps' measures round time per depth and picks the depth that maximizes tokens/s "
+                      "(default: %s)", params.speculative.draft.adaptive_tps ? "tps" : "heuristic"),
+        [](common_params & params, const std::string & value) {
+            if (value == "heuristic") {
+                params.speculative.draft.adaptive_tps = false;
+            } else if (value == "tps") {
+                params.speculative.draft.adaptive_tps = true;
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ADAPTIVE_MODE"));
 
     add_opt(common_arg(
         {"--spec-chain"}, "0|1|N",

@@ -1444,6 +1444,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int> n_last;  // [n_seq] drafts attempted in the most recent draft() call
     std::vector<common_speculative_adaptive> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller
 
+    // Throughput-optimizing depth (--spec-adaptive-mode tps), see common_speculative_adaptive_tps.
+    // A round runs from the start of one draft() for a seq to the start of the next one.
+    bool tps = false;
+    std::vector<common_speculative_adaptive_tps> tps_ctrl; // [n_seq]
+    std::vector<int64_t> t_round_start;                    // [n_seq] ggml_time_us() at the last draft() start
+    std::vector<uint8_t> round_pending;                    // [n_seq] a round is open and its time can be recorded
+
     int32_t defer_capacity() const {
         const int32_t draft_rows = std::max(this->params.n_max, (int32_t) n_seq);
         const int32_t decode_capacity = std::min(batch_capacity, ubatch_capacity);
@@ -1554,6 +1561,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 adaptive_ctrl[s].reset(this->params.n_max, this->params.n_min_adaptive);
             }
             SPC_TRC("%s", "adaptive draft depth enabled (draft-mtp-adaptive)\n");
+
+            if (this->params.adaptive_tps) {
+                tps = true;
+                tps_ctrl.assign(n_seq, common_speculative_adaptive_tps());
+                for (auto & c : tps_ctrl) {
+                    c.reset(this->params.n_max, this->params.n_min_adaptive);
+                }
+                t_round_start.assign(n_seq, 0);
+                round_pending.assign(n_seq, 0);
+                SPC_INF("adaptive draft depth: tps mode, depth range [%d, %d]\n",
+                        std::max(1, this->params.n_min_adaptive), this->params.n_max);
+            }
         }
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
@@ -1681,6 +1700,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // note: the server calls begin() after the prefill decode, so stale defer
         // rows are already handled by the position-rewind trim in process(). Rows
         // that remain here belong to this prompt and feed the next draft decode.
+        if (tps && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            // the open round (if any) spans the idle gap and the prefill; drop it
+            round_pending[seq_id] = 0;
+        }
+
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -1914,8 +1938,51 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // effective draft cap for this round: adaptive depth (or the user n_max), then
+    // clamped by the per-call context bound from the server
+    int draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) {
+        int cap = params.n_max;
+        if (tps) {
+            const int depth_before = tps_ctrl[seq_id].n_cur;
+            cap = tps_ctrl[seq_id].next_depth(params.n_max, params.n_min_adaptive);
+            // log on every depth change and every 256 rounds, with the full estimate table
+            // (E = expected tokens/round, T = round time, n = decayed timing samples)
+            const auto & c = tps_ctrl[seq_id];
+            if (c.n_cur != depth_before || (c.has_time() && c.n_rounds % 256 == 0 && c.probe_left == 0)) {
+                std::string tbl;
+                for (int n = std::max(1, params.n_min_adaptive); n <= std::min(params.n_max, (int32_t) common_speculative_adaptive_tps::N_DEPTH_MAX); ++n) {
+                    tbl += string_format(" | %d: E=%.2f T=%.1fms n=%.0f %.1ft/s", n,
+                            c.expected_tokens(n), c.round_time(n) / 1000.0f, c.t_w[n], 1e6f * c.rate(n));
+                }
+                SPC_TRC("tps draft depth seq %d: %d -> %d%s\n", (int) seq_id, depth_before, c.n_cur, tbl.c_str());
+            }
+        } else if (adaptive) {
+            cap = adaptive_ctrl[seq_id].n_cur;
+        }
+        if (dp.n_max > 0 && dp.n_max < cap) {
+            cap = dp.n_max;
+        }
+        return cap;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (tps) {
+            // close the previous round of every seq that drafts now; n_last still
+            // holds the number of tokens that round drafted
+            const int64_t t_now = ggml_time_us();
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!dparams[seq_id].drafting) {
+                    continue;
+                }
+                if (round_pending[seq_id]) {
+                    tps_ctrl[seq_id].observe_time(n_last[seq_id], (float) (t_now - t_round_start[seq_id]));
+                }
+                t_round_start[seq_id] = t_now;
+                round_pending[seq_id] = 1;
+            }
+        }
 
         common_batch_clear(batch);
 
@@ -1948,12 +2015,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_one].get();
                 common_sampler_reset(smpl);
 
-                // effective draft cap: adaptive depth (or n_max), then clamped by the
-                // per-call context bound from the server (same as the sequential path)
-                n_cap[seq_one] = adaptive ? adaptive_ctrl[seq_one].n_cur : params.n_max;
-                if (dp.n_max > 0 && dp.n_max < n_cap[seq_one]) {
-                    n_cap[seq_one] = dp.n_max;
-                }
+                n_cap[seq_one] = draft_cap(seq_one, dp);
                 const int n_chain = n_cap[seq_one];
 
                 // deferred rows at or past n_past hold candidates the verify
@@ -2106,12 +2168,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
 
-            // effective draft cap for this step: adaptive depth (or the user n_max),
-            // then clamped by the per-call context bound from the server
-            n_cap[seq_id] = adaptive ? adaptive_ctrl[seq_id].n_cur : params.n_max;
-            if (dp.n_max > 0 && dp.n_max < n_cap[seq_id]) {
-                n_cap[seq_id] = dp.n_max;
-            }
+            n_cap[seq_id] = draft_cap(seq_id, dp);
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
@@ -2255,7 +2312,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // update the adaptive controller only when this implementation produced the
         // accepted draft; on is_other the stats belong to a different speculator
-        if (adaptive && !is_other) {
+        if (tps) {
+            if (is_other) {
+                // another speculator's draft was verified this round; its time is not ours
+                round_pending[seq_id] = 0;
+            } else {
+                tps_ctrl[seq_id].observe_accept(n_last[seq_id], n_accepted);
+            }
+        } else if (adaptive && !is_other) {
             const int depth_before = adaptive_ctrl[seq_id].n_cur;
             adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted, params.n_max, params.n_min_adaptive);
             if (adaptive_ctrl[seq_id].n_cur != depth_before) {

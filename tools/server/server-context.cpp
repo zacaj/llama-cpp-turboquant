@@ -6,6 +6,7 @@
 #include "server-queue.h"
 #include "server-schema.h"
 #include "server-stream.h"
+#include "server-reqlog.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -1795,6 +1796,7 @@ private:
         }
 
         if (!is_resume) {
+            server_reqlog::get().init(params_base.model.path, model_tgt ? llama_model_n_layer(model_tgt) : 0);
             return init();
         }
 
@@ -2560,6 +2562,26 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        if (server_reqlog::get().enabled()) {
+            server_reqlog::request rl;
+            rl.response_id      = slot.task->params.oaicompat_cmpl_id;
+            rl.slot             = slot.id;
+            rl.prompt_tokens    = res->n_prompt_tokens;
+            rl.cached_tokens    = res->n_prompt_tokens_cache;
+            rl.prompt_processed = res->timings.prompt_n;
+            rl.prompt_ms        = res->timings.prompt_ms;
+            rl.predicted_n      = res->timings.predicted_n;
+            rl.predicted_ms     = res->timings.predicted_ms;
+            rl.draft_n          = res->timings.draft_n;
+            rl.draft_accepted   = res->timings.draft_n_accepted;
+            rl.temp             = slot.task->params.sampling.temp;
+            rl.top_p            = slot.task->params.sampling.top_p;
+            rl.top_k            = slot.task->params.sampling.top_k;
+            rl.min_p            = slot.task->params.sampling.min_p;
+            rl.truncated        = slot.truncated;
+            server_reqlog::get().log_request(rl);
+        }
 
         queue_results.send(std::move(res));
     }
