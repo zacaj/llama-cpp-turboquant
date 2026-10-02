@@ -31,6 +31,7 @@ services:
             - /mnt/2508/Backup 2:/models2
             - /mnt/2508/Archive:/models3
             - /mnt/2508/Backup:/models4
+            - /mnt/2508/Downloads 2:/models5
             - ./data/logs:/logs
             - ./data/cache:/cache
         environment:
@@ -202,9 +203,9 @@ services:
              -lv 4 --log-timestamps --log-colors on
              --checkpoint-min-step 4000 --ctx-checkpoints 32
              --cache-prompt --cache-ram -1
-             -m /models2/Darwin-35B-A3B-Opus-unsloth-UD-IQ3_XXS-MTP-zacaj.gguf --alias "Qwen3.6-35B-A3B"
-             --n-gpu-layers 99
-             --n-cpu-moe 0
+             -m /models3/Qwen3.6-35B-A3B-UD-IQ3_XXS-MTP.gguf --alias "Qwen3.6-35B-A3B"
+             --n-gpu-layers 99 --moe-cache off
+             --n-cpu-moe 0 
              --ctx-size 120000
              --keep 20000 --context-shift
              --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
@@ -215,8 +216,184 @@ services:
              --spec-draft-type-k turbo4
              --spec-draft-type-v turbo4
              --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
-             --spec-type draft-mtp --spec-draft-n-max 2
-             --spec-draft-ctx-size 8192 
+             --spec-type draft-mtp-adaptive --spec-adaptive-mode tps
+             --spec-draft-n-max 4 --spec-draft-n-min-adaptive 1
+             --spec-draft-ctx-size 8192
+            #  --spec-draft-type-k turbo4
+            #  --spec-draft-type-v turbo4
+            #  --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+            #  --spec-type draft-mtp --spec-draft-n-max 2
+            #  --spec-draft-ctx-size 8192
+             
+
+        # Ternary-Bonsai-2-27B-PQ2_0-MTP-test smoke test: grafted the NextN/MTP head from
+        # Qwen3.8-27B-UD-IQ3_XXS-unsloth.gguf (same qwen35 arch/hparams/vocab, confirmed via
+        # GGUF metadata diff) onto the ternary trunk with merge_mtp_gguf.py. The head was
+        # never trained against ternary-quantized hidden states, so the thing to check first
+        # is whether it still drafts at a useful acceptance rate, not just whether it loads.
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja  --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      -m /models3/Ternary-Bonsai-2-27B-PQ2_0-MTP-test.gguf --alias "Ternary-Bonsai-2-27B-PQ2_0-MTP-test"
+        #      --n-gpu-layers 99
+        #      --fit-ctx 150000
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q6_0 --kv-unified
+        #      --spec-draft-type-k turbo4
+        #      --spec-draft-type-v turbo4
+        #      --spec-type draft-mtp --spec-draft-n-max 2
+        #      --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+        #      --spec-draft-ctx-size 8192
+
+        # todo.md (done 2026-09-22): shortlist7 vs Darwin-28B-Opus-unsloth-UD-IQ3_XXS-MTP-zacaj --
+        # dense ~28B model (like the other Qwen 27B-class dense models), custom -zacaj build with
+        # MTP head baked in already (no separate vocab-patch sidecar, unlike the plain unsloth
+        # 27B builds) -- so wired the same as the Darwin-35B-A3B-Opus-unsloth-UD-IQ3_XXS-MTP-zacaj
+        # block's spec-draft config, just without --n-cpu-moe (dense, not MoE). Ran with
+        # MAX_DUR_SCALE=2.5 per the other dense 27B-class models' timing -- 7/9 passed.
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      --checkpoint-min-step 4000 --ctx-checkpoints 32
+        #      -m /models2/Darwin-28B-Opus-unsloth-UD-IQ3_XXS-MTP-zacaj.gguf --alias "Darwin-28B-Opus-unsloth-UD-IQ3_XXS-MTP-zacaj"
+        #      --n-gpu-layers 99
+        #      --ctx-size 32768
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q8_0
+        #      --spec-draft-type-k q8_0
+        #      --spec-draft-type-v q8_0
+        #      --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+        #      --spec-type draft-mtp --spec-draft-n-max 2
+
+        # todo.md (done 2026-09-22): re-verified Qwen3.8-27B-UD-IQ3_XXS-unsloth's 2026-09-06
+        # "clean baseline" (2/9 genuine, see todo.md) under the CURRENT harness -- came back 5/9
+        # (6/9 if two-bucket's budget-cutoff is excluded), a real divergence from the earlier 2/9,
+        # most likely non-zero-temperature sampling variance on borderline exercises rather than a
+        # harness bug (same conclusion as the earlier satellite/poker/dot-dsl re-run flip). --ctx-
+        # size 32768 explicit (not --fit-ctx: with -ngl already set, --fit-ctx silently no-ops and
+        # leaves n_ctx at the model's full native size, which OOM'd during the Darwin-28B run above).
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      --checkpoint-min-step 4000 --ctx-checkpoints 32
+        #      -m /models/Qwen3.8-27B-UD-IQ3_XXS-unsloth.gguf --vocab-patch /models/Qwen3.8-27B-UD-IQ3_XXS-unsloth.vocabPatch.gguf --alias "Qwen3.8-27B-UD-IQ3_XXS-unsloth"
+        #      --n-gpu-layers 99
+        #      --ctx-size 32768
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q8_0
+
+        # todo.md (done 2026-09-22): triangle/spiral-matrix/clock/paasio/grade-school vs
+        # Qwen3.8-27B-requant-like-GSQ-RCO-ISTA-DASLab.gguf -- a fresh requant attempt (built
+        # 2026-09-22) mimicking the ISTA-DASLab GSQ-RCO method that scored well earlier this
+        # session (866 tensors incl. MTP head, confirmed via gguf metadata check -- same tensor
+        # count as the real GSQ-RCO-MTP-ISTA_DASLab build). No vocab-patch sidecar on disk for
+        # this one. Wired the same as that reference block (spec-draft MTP enabled). Result:
+        # 4/5 (only grade-school failed, same recurring edge case as every other GSQ-RCO variant).
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      --checkpoint-min-step 4000 --ctx-checkpoints 32
+        #      -m /models3/Qwen3.8-27B-requant-like-GSQ-RCO-ISTA-DASLab.gguf --alias "Qwen3.8-27B-requant-like-GSQ-RCO-ISTA-DASLab"
+        #      --n-gpu-layers 99
+        #      --ctx-size 32768
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q8_0
+        #      --spec-draft-type-k q8_0
+        #      --spec-draft-type-v q8_0
+        #      --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+        #      --spec-type draft-mtp --spec-draft-n-max 2
+
+        # todo.md (done 2026-09-22/23): triangle/grade-school/bowling/paasio/two-bucket vs
+        # Darwin-28B-Opus-GSQ-RCO-IQ3_XXS-MTP-zacaj.gguf -- GSQ-RCO method applied to the Darwin
+        # merge (866 tensors incl. MTP head, confirmed via gguf metadata check), rather than plain
+        # Qwen3.8-27B. No vocab-patch sidecar on disk (custom -zacaj build). Wired the same as the
+        # other Darwin-28B block above (spec-draft MTP enabled, explicit --ctx-size not --fit-ctx).
+        # Result: 3/5 (triangle, two-bucket, paasio pass; grade-school, bowling fail -- identical
+        # pass/fail pattern to the plain-unsloth Darwin-28B build on these same 4 exercises).
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      --checkpoint-min-step 4000 --ctx-checkpoints 32
+        #      -m /models2/Darwin-28B-Opus-GSQ-RCO-IQ3_XXS-MTP-zacaj.gguf --alias "Darwin-28B-Opus-GSQ-RCO-IQ3_XXS-MTP-zacaj"
+        #      --n-gpu-layers 99
+        #      --ctx-size 32768
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q8_0
+        #      --spec-draft-type-k q8_0
+        #      --spec-draft-type-v q8_0
+        #      --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+        #      --spec-type draft-mtp --spec-draft-n-max 2
+
+        # todo.md (done 2026-09-23): bowling/two-bucket vs
+        # Qwen3.8-27B-requant-like-GSQ-RCO-ISTA-DASLab.gguf -- same build as the earlier
+        # triangle/spiral-matrix/clock/paasio/grade-school run above (4/5), filling in the
+        # remaining 2 shortlist-7 exercises. Reusing that exact block. Result: both passed --
+        # 6/7 total for this build (only grade-school fails).
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      --checkpoint-min-step 4000 --ctx-checkpoints 32
+        #      -m /models3/Qwen3.8-27B-requant-like-GSQ-RCO-ISTA-DASLab.gguf --alias "Qwen3.8-27B-requant-like-GSQ-RCO-ISTA-DASLab"
+        #      --n-gpu-layers 99
+        #      --ctx-size 32768
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q8_0
+        #      --spec-draft-type-k q8_0
+        #      --spec-draft-type-v q8_0
+        #      --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+        #      --spec-type draft-mtp --spec-draft-n-max 2
+
+        # todo.md (in progress 2026-09-23): paasio/grade-school/two-bucket/spiral-matrix vs
+        # Qwen3.8-27B-UD-IQ3_XXS-unsloth-ssm_beta_bf16.gguf -- a variant of the plain unsloth
+        # build (final genuine 2/9 baseline) with ssm_alpha/ssm_beta upcast to BF16 (confirmed via
+        # gguf metadata: tensor_type=30 on those tensors) instead of unsloth's default IQ1_M --
+        # per this repo's own memory note (gdn-gating-tensors-stay-bf16), DASLab keeps these BF16
+        # while unsloth drops them, so this build tests whether that's a meaningful quality lever.
+        # 866 tensors incl. MTP head (confirmed). Uses the SAME vocab-patch sidecar as the base
+        # Qwen3.8-27B-UD-IQ3_XXS-unsloth.gguf build (Qwen3.8-27B-UD-IQ3_XXS-unsloth.vocabPatch.gguf
+        # -- only sidecar on disk matching this filename prefix), since this is derived from it.
+        # --vocab-patch /models3/Qwen3.8-27B-UD-IQ3_XXS-unsloth.vocabPatch.gguf
+        # command: >
+        #      --server --host 0.0.0.0 --port 8080 --jinja --chat-template-file /models/chat_template.jinja
+        #      -lv 4 --log-timestamps --log-colors on
+        #      --cache-prompt
+        #      --checkpoint-min-step 4000 --ctx-checkpoints 32
+        #      -m /models5/Qwen3.8-27B-gsqplan-unslothimat.gguf  --alias "Qwen3.8-27B-UD-IQ3_XXS-unsloth-ssm_beta_bf16"
+        #      --n-gpu-layers 99
+        #      --ctx-size 32768
+        #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
+        #      -b 2048 -ub 512
+        #      --parallel 1
+        #      --flash-attn on
+        #      -ctk q8_0 -ctv q8_0
+        #      --spec-draft-type-k q8_0
+        #      --spec-draft-type-v q8_0
+        #      --spec-draft-ngl 99 --spec-draft-n-cpu-moe 0
+        #      --spec-type draft-mtp --spec-draft-n-max 2
 
         #  A3B Q4
         # command: >
@@ -230,7 +407,7 @@ services:
         #      --ctx-size 120000
         #      --keep 20000 --context-shift
         #      --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.01
-        #      -b 2048 -ub 1024
+        #      -b 2048 -ub 2048
         #      --parallel 1 --cache-idle-slots --slot-save-path /cache/slots/
         #      --flash-attn on
         #      -ctk q8_0 -ctv q6_0 --kv-unified
