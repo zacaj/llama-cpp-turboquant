@@ -3,6 +3,7 @@
 #include "server-models.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
+#include "server-reqlog.h"
 #include "server-tools.h"
 
 #include "arg.h"
@@ -446,6 +447,8 @@ int llama_server(common_params & params, int argc, char ** argv) {
             });
         }
 
+        server_reqlog::get().argc = argc;
+        server_reqlog::get().argv = argv;
         if (!ctx_server.load_model(params)) {
             clean_up();
             if (ctx_http.thread.joinable()) {

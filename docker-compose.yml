@@ -36,6 +36,8 @@ services:
         environment:
             - TURBO_AUTO_ASYMMETRIC=0
             - GGML_TQ_NATIVE=1
+            # per-request stats + startup config TSVs (server-requests.tsv / server-configs.tsv)
+            - LLAMA_REQ_LOG_DIR=/logs
             # - TURBO_LAYER_ADAPTIVE=1/2
             # - GGML_CUDA_FORCE_MMQ=1
         # ── -ctk / -ctv quick-reference (all entries >90% quality vs f16/f16) ───
