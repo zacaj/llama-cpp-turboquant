@@ -1,6 +1,7 @@
 #include "speculative-adaptive.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -406,6 +407,26 @@ static void test_tps_single_step(void) {
     assert(ctrl.n_cur >= 7); // flat cost, high acceptance: it still gets deep
 }
 
+// depth 1 anomalously slow (measured), 2 and 3 linear, 4 never measured: the
+// fit is bent flat by depth 1, but depth 4 must not be estimated cheaper than 3
+static void test_tps_unmeasured_not_cheaper(void) {
+    common_speculative_adaptive_tps ctrl;
+    ctrl.reset(4, 1);
+    for (int i = 0; i < 40; ++i) {
+        ctrl.observe_accept(1, 0); // feed acceptance so E() is sane
+    }
+    ctrl.req_run = 100; // past the settle window
+    for (int i = 0; i < 20; ++i) {
+        ctrl.observe_time(1, 85000.0f);
+        ctrl.observe_time(2, 68000.0f);
+        ctrl.observe_time(3, 76000.0f);
+    }
+    assert(ctrl.t_w[4] == 0.0f);
+    assert(ctrl.round_time(4) >= ctrl.round_time(3));
+    assert(ctrl.round_time(4) >= 2.0f * ctrl.round_time(3) - ctrl.round_time(2) - 1.0f);
+    assert(ctrl.round_time(4) > 76000.0f);
+}
+
 static void test_tps_outlier(void) {
     uint32_t rng = 42;
     common_speculative_adaptive_tps ctrl;
@@ -417,6 +438,126 @@ static void test_tps_outlier(void) {
     assert(ctrl.round_time(d) < 2.0f * (10000.0f + 200.0f * d));
     assert(ctrl.next_depth(8, 1) >= d - 1);
     assert(ctrl.n_cur == d);
+}
+
+// extra unverified draft tokens judged against the bonus token feed position n+1
+static void test_tps_shadow(void) {
+    common_speculative_adaptive_tps ctrl;
+    ctrl.reset(4, 1);
+    const float e_before = ctrl.expected_tokens(3);
+    for (int i = 0; i < 40; ++i) {
+        ctrl.observe_accept(2, 2);
+        ctrl.observe_shadow(2, true);
+    }
+    assert(ctrl.acc_try[3] > 10.0f);
+    assert(ctrl.expected_tokens(3) > e_before);
+    assert(ctrl.expected_tokens(3) > 3.5f); // q3 ~ 1 -> E(3) ~ 4
+
+    for (int i = 0; i < 200; ++i) {
+        ctrl.observe_accept(2, 2);
+        ctrl.observe_shadow(2, false);
+    }
+    assert(ctrl.expected_tokens(3) < ctrl.expected_tokens(2) + 0.2f);
+}
+
+// a depth not drafted lately keeps its offset from the fit, so it rises with context
+static void test_tps_ctx_drift(void) {
+    common_speculative_adaptive_tps ctrl;
+    ctrl.reset(4, 1);
+    ctrl.req_run = 100;
+    for (int i = 0; i < 40; ++i) {
+        ctrl.observe_time(2, 17000.0f, 1000);
+        ctrl.observe_time(3, 21000.0f, 1000);
+    }
+    const float t3_early = ctrl.round_time(3);
+    // context grows to 20k at depth 2 only; every depth gets +3ms there
+    for (int i = 0; i < 300; ++i) {
+        const int ctx = 1000 + i * 63;
+        ctrl.observe_time(2, 17000.0f + 3000.0f * (ctx - 1000) / 19000.0f, ctx);
+    }
+    const float t3_late = ctrl.round_time(3);
+    printf("  ctx drift: T(3) %.0f -> %.0f us, T(2) %.0f us\n", t3_early, t3_late, ctrl.round_time(2));
+    assert(t3_late > t3_early + 2000.0f);
+    assert(t3_late > ctrl.round_time(2) + 2500.0f);
+}
+
+// depth and context confounded, as within a real request: shallow depths measured
+// early (short context), deep ones late. The fit must not blame context on depth.
+static void test_tps_ctx_confounded(void) {
+    auto truth = [](int n, int ctx) { return 12000.0f + 3500.0f * n + 0.5f * ctx; }; // +0.5us/token of ctx
+    uint32_t rng = 5;
+    common_speculative_adaptive_tps ctrl;
+    ctrl.reset(4, 1);
+    ctrl.req_run = 100;
+    int ctx = 0;
+    const int plan[4][2] = { { 1, 150 }, { 2, 300 }, { 3, 400 }, { 4, 600 } }; // depth, rounds
+    for (const auto & p : plan) {
+        for (int r = 0; r < p[1]; ++r) {
+            ctx += p[0] + 1;
+            ctrl.observe_time(p[0], truth(p[0], ctx) * (0.97f + 0.06f * tps_rand(rng)), ctx);
+        }
+    }
+    for (int n = 1; n <= 4; ++n) {
+        const float t = ctrl.round_time(n), want = truth(n, ctx);
+        printf("  confounded ctx %d: T(%d) %.0f vs true %.0f us\n", ctx, n, t, want);
+        assert(std::fabs(t - want) < 0.06f * want);
+    }
+
+    // a new request: context drops back to ~0 while still at depth 4
+    for (int r = 0; r < 10; ++r) {
+        ctrl.observe_time(4, truth(4, 50 * r), 50 * r);
+    }
+    for (int n = 1; n <= 4; ++n) {
+        const float t = ctrl.round_time(n), want = truth(n, 450);
+        printf("  after reset ctx 450: T(%d) %.0f vs true %.0f us\n", n, t, want);
+        assert(std::fabs(t - want) < 0.08f * want);
+    }
+}
+
+// acceptance alternating in bursts (code blocks inside prose): both the default
+// and a fast (short window/dwell) tuning must stay near the best fixed depth
+static float tps_bursty_rate(int acc_window, int min_dwell, int burst) {
+    uint32_t rng = 77;
+    common_speculative_adaptive_tps ctrl;
+    ctrl.reset(4, 1);
+    ctrl.acc_decay = 1.0f - 1.0f / acc_window;
+    ctrl.min_dwell = min_dwell;
+    const float t0 = 10000.0f, t1 = 3500.0f;
+    double tok = 0, us = 0;
+    int prev1 = -1;
+    for (int r = 0; r < 6000; ++r) {
+        const float q = (r / burst) % 2 ? 0.92f : 0.60f;
+        const int d = ctrl.next_depth(4, 1);
+        int n_acc = 0;
+        while (n_acc < d && tps_rand(rng) < q) {
+            n_acc++;
+        }
+        ctrl.observe_accept(d, n_acc);
+        const float t = (t0 + t1 * d) * (0.95f + 0.1f * tps_rand(rng)) + (d != prev1 ? 3000.0f : 0.0f);
+        ctrl.observe_time(d, t);
+        prev1 = d;
+        tok += n_acc + 1;
+        us  += t;
+    }
+    return (float) (tok / us * 1e6);
+}
+
+static void test_tps_bursty(void) {
+    for (int burst : { 40, 80, 200 }) {
+        // best single fixed depth over the whole mix, for reference
+        float best_fixed = 0.0f;
+        for (int n = 1; n <= 4; ++n) {
+            // equal rounds in each phase: total tokens over total time
+            const float t = 10000.0f + 3500.0f * n;
+            const float e = tps_true_rate(n, 0.92f, 10000.0f, 3500.0f) * t + tps_true_rate(n, 0.60f, 10000.0f, 3500.0f) * t;
+            best_fixed = std::max(best_fixed, e / (2.0f * t) * 1e6f);
+        }
+        const float def  = tps_bursty_rate(50, 32, burst);
+        const float fast = tps_bursty_rate(12, 8,  burst);
+        printf("  bursty %3d rounds: default %.1f, window 12/dwell 8 %.1f, best fixed ~%.1f tok/s\n", burst, def, fast, best_fixed);
+        assert(def  >= 0.95f * best_fixed);
+        assert(fast >= 0.95f * best_fixed);
+    }
 }
 
 static void test_tps_explore_bounds(void) {
@@ -454,7 +595,12 @@ int main(void) {
     test_tps_converges();
     test_tps_tracks_content();
     test_tps_switch_penalty();
+    test_tps_shadow();
+    test_tps_ctx_drift();
+    test_tps_ctx_confounded();
+    test_tps_bursty();
     test_tps_single_step();
+    test_tps_unmeasured_not_cheaper();
     test_tps_outlier();
     test_tps_explore_bounds();
 

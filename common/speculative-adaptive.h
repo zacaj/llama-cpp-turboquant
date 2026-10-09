@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdlib>
+
 #include <algorithm>
 
 // Adaptive draft depth controller for MTP speculative decoding (draft-mtp-adaptive).
@@ -132,20 +134,25 @@ struct common_speculative_adaptive {
 // never left the depth it started probing from.
 struct common_speculative_adaptive_tps {
     static constexpr int   N_DEPTH_MAX   = 32;     // hard cap on tracked depth
-    static constexpr float ACC_DECAY     = 0.98f;  // acceptance history ~50 rounds (~150 tokens)
+    static constexpr int   ACC_WINDOW    = 50;     // acceptance history ~50 rounds (~150 tokens); env LLAMA_SPEC_TPS_ACC_WINDOW
     static constexpr float TIME_DECAY    = 0.995f; // timing history ~200 rounds
     static constexpr float ACC_PRIOR_W   = 2.0f;   // pseudo-count weight of the q[j] prior
     static constexpr float ACC_PRIOR_Q1  = 0.7f;   // prior for q[1] before any accept feedback
-    static constexpr float TIME_PRIOR_W  = 3.0f;   // pseudo-count weight of the linear fit in T(n)
+    static constexpr float TIME_PRIOR_W  = 3.0f;   // pseudo-count weight of the fit in a depth's own offset
     static constexpr float SLOPE_PRIOR   = 0.10f;  // per-token cost as a fraction of T, until two depths are measured
-    static constexpr float SWITCH_MARGIN = 1.01f;  // a new best must beat the current depth by 1%
+    static constexpr float MARGIN_UP     = 1.04f;  // a deeper depth must beat the current one by 4% ...
+    static constexpr float MARGIN_DOWN   = 1.01f;  // ... a shallower one by only 1%: near a tie, less verify work is the safer bet
+    static constexpr int   MIN_DWELL     = 32;     // rounds to hold a depth after a change before moving again; env LLAMA_SPEC_TPS_MIN_DWELL
     static constexpr float OUTLIER_CLIP  = 4.0f;   // clip samples above 4x the current estimate
-    static constexpr int   EXPLORE_EVERY = 48;     // probe a neighbor depth every N rounds
+    static constexpr int   EXPLORE_EVERY = 96;     // probe a neighbor depth every N rounds ...
+    static constexpr int   BACKOFF_MAX   = 2;      // ... stretched up to 4x while probes confirm n_cur
     static constexpr int   PROBE_LEN     = 4;      // rounds per probe (the first SETTLE_ROUNDS are not timed)
     static constexpr int   SETTLE_ROUNDS = 2;      // rounds after a depth change whose time is discarded
     static constexpr float PROBE_SKIP_BELOW = 0.90f; // a neighbor below 90% of the current rate is "clearly worse"
     static constexpr float PROBE_SKIP_MIN_W = 3.0f;  // ... once it has this many (decayed) timing samples
     static constexpr int   PROBE_SKIP_EVERY = 4;     // ... and is then probed only every 4th opportunity
+    static constexpr int   SHADOW_EVERY  = 8;      // draft one unverified extra token every N rounds (see observe_shadow)
+    static constexpr double CTX_SCALE    = 1e-3;   // context enters the time fit in thousands of tokens
 
     int n_cur      = 1; // current best depth
     int n_rounds   = 0; // rounds since reset, drives exploration
@@ -155,17 +162,30 @@ struct common_speculative_adaptive_tps {
     int last_req   = 0; // depth returned by the last next_depth() call
     int req_run    = 0; // consecutive next_depth() calls that returned last_req
     int n_skipped  = 0; // probe opportunities skipped for clearly worse neighbors
+    int n_dwell    = 0; // rounds since the last depth change
+    int n_since_explore = 0; // rounds since the last probe opportunity
+    int backoff    = 0; // consecutive probes that did not move n_cur
+    int n_cur_at_probe = 0; // n_cur when the last probe started
+    double ctx_now = 0; // context length (scaled) of the latest timed round
+    // tunables, from the env at reset(): a shorter acceptance window / dwell follows
+    // content changes faster but reacts to more noise
+    float acc_decay = 1.0f - 1.0f / ACC_WINDOW;
+    int   min_dwell = MIN_DWELL;
 
     // acceptance: decayed counts for draft position j (1-based)
     float acc_hit[N_DEPTH_MAX + 1] = {};
     float acc_try[N_DEPTH_MAX + 1] = {};
 
-    // timing: decayed per-n sums of round time in microseconds (n = tokens drafted)
-    float t_sum[N_DEPTH_MAX + 1] = {};
-    float t_w  [N_DEPTH_MAX + 1] = {};
-
-    // decayed weighted least-squares sums for T(n) ~ a + b*n
-    double s_w = 0, s_x = 0, s_y = 0, s_xx = 0, s_xy = 0;
+    // timing: per-depth decayed sums of round time (y, microseconds) and context
+    // (c, scaled). Depth and context are confounded within a request (shallow depths
+    // get measured early, deep ones late), so the context slope is estimated only
+    // from variation WITHIN each depth, and the depth trend only across depth means
+    // shifted to the current context.
+    float  t_w [N_DEPTH_MAX + 1] = {};
+    double t_c [N_DEPTH_MAX + 1] = {};
+    double t_y [N_DEPTH_MAX + 1] = {};
+    double t_cc[N_DEPTH_MAX + 1] = {};
+    double t_cy[N_DEPTH_MAX + 1] = {};
 
     static int clamp_cap(int n_max) {
         return std::min(std::max(1, n_max), N_DEPTH_MAX);
@@ -179,6 +199,12 @@ struct common_speculative_adaptive_tps {
     void reset(int n_max, int n_min_adaptive) {
         *this = common_speculative_adaptive_tps();
         n_cur = clamp_floor(n_max, n_min_adaptive);
+        auto env_int = [](const char * name, int def, int lo, int hi) {
+            const char * e = std::getenv(name);
+            return e ? std::min(std::max(std::atoi(e), lo), hi) : def;
+        };
+        acc_decay = 1.0f - 1.0f / (float) env_int("LLAMA_SPEC_TPS_ACC_WINDOW", ACC_WINDOW, 2, 10000);
+        min_dwell = env_int("LLAMA_SPEC_TPS_MIN_DWELL", MIN_DWELL, 1, 10000);
     }
 
     // feed one verification result
@@ -190,8 +216,8 @@ struct common_speculative_adaptive_tps {
         }
 
         for (int j = 1; j <= N_DEPTH_MAX; ++j) {
-            acc_hit[j] *= ACC_DECAY;
-            acc_try[j] *= ACC_DECAY;
+            acc_hit[j] *= acc_decay;
+            acc_try[j] *= acc_decay;
         }
 
         // positions 1..n_accepted were accepted; the first rejected position (if
@@ -205,17 +231,38 @@ struct common_speculative_adaptive_tps {
         }
     }
 
-    // feed the wall time of one full round in which n_draft tokens were drafted
-    void observe_time(int n_draft, float t_us) {
+    // an unverified extra draft token at position n_draft + 1, judged for free: when
+    // all n_draft tokens were accepted, the target's bonus token is its pick for that
+    // very position, so a match means a deeper verify would have accepted it too
+    void observe_shadow(int n_draft, bool hit) {
+        const int j = n_draft + 1;
+        if (n_draft <= 0 || j > N_DEPTH_MAX) {
+            return;
+        }
+        acc_hit[j] += hit ? 1.0f : 0.0f;
+        acc_try[j] += 1.0f;
+    }
+
+    // should this round draft an unverified extra token (depth < cap only)
+    bool want_shadow(int depth, int n_max) const {
+        return depth < clamp_cap(n_max) && probe_left == 0 && n_rounds % SHADOW_EVERY == 0;
+    }
+
+    // feed the wall time of one full round in which n_draft tokens were drafted,
+    // with n_ctx tokens in context
+    void observe_time(int n_draft, float t_us, int n_ctx = 0) {
         if (n_draft < 0 || n_draft > N_DEPTH_MAX || !(t_us > 0.0f)) {
             return;
         }
 
         // the round being observed is the one started by the last next_depth() call;
-        // right after a depth change it paid for CUDA graph warmup/capture, not for depth
+        // right after a depth change it paid for a graph rebuild, not for depth
         if (req_run <= SETTLE_ROUNDS) {
             return;
         }
+
+        const double c = n_ctx * CTX_SCALE;
+        ctx_now = c;
 
         // one stall (another slot's prefill, a host hiccup) must not poison the model
         if (t_w[n_draft] >= 2.0f) {
@@ -223,21 +270,26 @@ struct common_speculative_adaptive_tps {
         }
 
         for (int n = 0; n <= N_DEPTH_MAX; ++n) {
-            t_sum[n] *= TIME_DECAY;
-            t_w[n]   *= TIME_DECAY;
+            t_w [n] *= TIME_DECAY;
+            t_c [n] *= TIME_DECAY;
+            t_y [n] *= TIME_DECAY;
+            t_cc[n] *= TIME_DECAY;
+            t_cy[n] *= TIME_DECAY;
         }
-        t_sum[n_draft] += t_us;
-        t_w[n_draft]   += 1.0f;
-
-        s_w  = s_w  * TIME_DECAY + 1.0;
-        s_x  = s_x  * TIME_DECAY + n_draft;
-        s_y  = s_y  * TIME_DECAY + t_us;
-        s_xx = s_xx * TIME_DECAY + (double) n_draft * n_draft;
-        s_xy = s_xy * TIME_DECAY + (double) n_draft * t_us;
+        t_w [n_draft] += 1.0f;
+        t_c [n_draft] += c;
+        t_y [n_draft] += t_us;
+        t_cc[n_draft] += c * c;
+        t_cy[n_draft] += c * t_us;
     }
 
     bool has_time() const {
-        return s_w > 0.0;
+        for (int n = 0; n <= N_DEPTH_MAX; ++n) {
+            if (t_w[n] > 0.0f) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // expected tokens committed per round with depth n (includes the bonus token)
@@ -253,34 +305,88 @@ struct common_speculative_adaptive_tps {
         return e;
     }
 
-    // linear fit of round time vs tokens drafted; the slope falls back to a prior
-    // until at least two distinct depths are measured, and is never negative
-    float fit_time(int n) const {
-        const double y_mean = s_y / s_w;
-        const double x_mean = s_x / s_w;
-        const double var_x  = s_xx / s_w - x_mean * x_mean;
+    // context slope (us per scaled ctx unit), pooled from within-depth variation only
+    double ctx_slope() const {
+        double num = 0.0, den = 0.0;
+        for (int n = 0; n <= N_DEPTH_MAX; ++n) {
+            if (t_w[n] <= 0.0f) {
+                continue;
+            }
+            num += t_cy[n] - t_c[n] * t_y[n] / t_w[n];
+            den += t_cc[n] - t_c[n] * t_c[n] / t_w[n];
+        }
+        return den > 1e-6 ? std::max(num / den, 0.0) : 0.0;
+    }
 
-        double b = SLOPE_PRIOR * y_mean;
-        if (var_x > 0.01) {
-            b = (s_xy / s_w - x_mean * y_mean) / var_x;
+    // mean round time measured at depth n, shifted to the current context
+    double depth_mean(int n, double slope) const {
+        return t_y[n] / t_w[n] + slope * (ctx_now - t_c[n] / t_w[n]);
+    }
+
+    // weighted linear trend across the context-adjusted depth means; the slope falls
+    // back to a prior until two depths are measured, and is never negative
+    float fit_time(int n) const {
+        const double slope = ctx_slope();
+        double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (int k = 0; k <= N_DEPTH_MAX; ++k) {
+            if (t_w[k] <= 0.0f) {
+                continue;
+            }
+            const double y = depth_mean(k, slope);
+            sw  += t_w[k];
+            sx  += t_w[k] * k;
+            sy  += t_w[k] * y;
+            sxx += t_w[k] * k * k;
+            sxy += t_w[k] * k * y;
+        }
+        const double x_m = sx / sw;
+        const double y_m = sy / sw;
+        const double vxx = sxx / sw - x_m * x_m;
+
+        double b = SLOPE_PRIOR * y_m;
+        if (vxx > 0.01) {
+            b = (sxy / sw - x_m * y_m) / vxx;
         }
         b = std::max(b, 0.0);
 
-        return (float) std::max(y_mean + b * (n - x_mean), 0.05 * y_mean);
+        return (float) std::max(y_m + b * (n - x_m), 0.05 * y_m);
     }
 
-    // estimated round time for n drafted tokens: per-n mean shrunk toward the fit
+    // estimated round time for n drafted tokens at the current context: the depth's
+    // own context-adjusted mean, shrunk toward the trend. A thinly sampled depth above
+    // measured ones is also floored at the depth below it plus that depth's own step
+    // cost: drafting more never costs less, and an anomalous low depth (e.g. a slow
+    // 2-token verify path) must not make an unmeasured deeper depth look cheap.
     float round_time(int n) const {
-        return (t_sum[n] + TIME_PRIOR_W * fit_time(n)) / (t_w[n] + TIME_PRIOR_W);
+        const float fit = fit_time(n);
+        float t = fit;
+        if (t_w[n] > 0.0f) {
+            t = (float) ((t_w[n] * depth_mean(n, ctx_slope()) + TIME_PRIOR_W * fit) / (t_w[n] + TIME_PRIOR_W));
+        }
+        if (n >= 3 && t_w[n] < PROBE_SKIP_MIN_W && t_w[n - 1] >= PROBE_SKIP_MIN_W) {
+            const float t1 = round_time(n - 1);
+            const float t2 = round_time(n - 2);
+            t = std::max(t, t1 + std::max(0.0f, t1 - t2));
+        }
+        return t;
     }
 
     float rate(int n) const {
         return expected_tokens(n) / round_time(n);
     }
 
+    int explore_every() const {
+        return EXPLORE_EVERY << backoff;
+    }
+
     // pick the depth for the next round
     int next_depth(int n_max, int n_min_adaptive) {
-        const int d = pick_depth(n_max, n_min_adaptive);
+        // debug: LLAMA_SPEC_PIN_DEPTH=N pins the tps controller to depth N (buffers still sized by n_max)
+        static const int pin = [] { const char * e = std::getenv("LLAMA_SPEC_PIN_DEPTH"); return e ? std::atoi(e) : 0; }();
+        const int d = pin > 0 ? std::min(pin, n_max) : pick_depth(n_max, n_min_adaptive);
+        if (pin > 0) {
+            ++n_rounds; // keeps the shadow cadence running while pinned
+        }
         req_run  = d == last_req ? req_run + 1 : 1;
         last_req = d;
         return d;
@@ -297,23 +403,48 @@ struct common_speculative_adaptive_tps {
             return std::min(std::max(probe_n, floor), cap);
         }
 
+        ++n_rounds;
+
         if (!has_time()) {
             return n_cur;
         }
 
-        int   best      = n_cur;
-        float best_rate = rate(n_cur) * SWITCH_MARGIN;
+        // best depth with asymmetric hysteresis: going deeper must clearly pay,
+        // going shallower only has to tie, since a tie at less verify work is the
+        // safer bet when the estimates are within noise
+        const float r_cur = rate(n_cur);
+        int   best  = n_cur;
+        float score = 1.0f;
         for (int n = floor; n <= cap; ++n) {
-            const float r = rate(n);
-            if (r > best_rate) {
-                best      = n;
-                best_rate = r;
+            if (n == n_cur) {
+                continue;
+            }
+            const float rel = rate(n) / (r_cur * (n > n_cur ? MARGIN_UP : MARGIN_DOWN));
+            if (rel > score) {
+                best  = n;
+                score = rel;
             }
         }
-        // one step at a time toward the best depth
-        n_cur += (best > n_cur) - (best < n_cur);
+        // one step at a time toward the best depth, and not again until the new
+        // depth has been held long enough for its estimate to mean something
+        // one step at a time toward the best depth, and not again until the new
+        // depth has been held long enough for its estimate to mean something
+        if (++n_dwell >= min_dwell && best != n_cur) {
+            n_cur  += (best > n_cur) - (best < n_cur);
+            n_dwell = 0;
+            if (n_cur_at_probe != 0) {
+                backoff        = 0;
+                n_cur_at_probe = 0;
+            }
+        }
 
-        if (++n_rounds % EXPLORE_EVERY == 0 && cap > floor) {
+        if (++n_since_explore >= explore_every() && cap > floor) {
+            n_since_explore = 0;
+            if (n_cur_at_probe != 0) {
+                backoff = std::min(backoff + 1, BACKOFF_MAX);
+            }
+            n_cur_at_probe = n_cur;
+
             explore_up = !explore_up;
             int probe = n_cur + (explore_up ? 1 : -1);
             if (probe > cap || probe < floor) {

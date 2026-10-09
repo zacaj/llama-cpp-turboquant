@@ -1450,6 +1450,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<common_speculative_adaptive_tps> tps_ctrl; // [n_seq]
     std::vector<int64_t> t_round_start;                    // [n_seq] ggml_time_us() at the last draft() start
     std::vector<uint8_t> round_pending;                    // [n_seq] a round is open and its time can be recorded
+    std::vector<uint8_t> round_shadow;                     // [n_seq] this round drafted an extra unverified token
+    std::vector<llama_token> shadow_tok;                   // [n_seq] that token (-1: none to judge)
+    std::vector<int>     last_accepted;                    // [n_seq] n_accepted of the last verify
 
     int32_t defer_capacity() const {
         const int32_t draft_rows = std::max(this->params.n_max, (int32_t) n_seq);
@@ -1570,6 +1573,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 t_round_start.assign(n_seq, 0);
                 round_pending.assign(n_seq, 0);
+                round_shadow.assign(n_seq, 0);
+                shadow_tok.assign(n_seq, -1);
+                last_accepted.assign(n_seq, 0);
                 SPC_INF("adaptive draft depth: tps mode, depth range [%d, %d]\n",
                         std::max(1, this->params.n_min_adaptive), this->params.n_max);
             }
@@ -1703,6 +1709,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (tps && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // the open round (if any) spans the idle gap and the prefill; drop it
             round_pending[seq_id] = 0;
+            round_shadow[seq_id]  = 0;
+            shadow_tok[seq_id]    = -1;
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -1954,7 +1962,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     tbl += string_format(" | %d: E=%.2f T=%.1fms n=%.0f %.1ft/s", n,
                             c.expected_tokens(n), c.round_time(n) / 1000.0f, c.t_w[n], 1e6f * c.rate(n));
                 }
-                SPC_TRC("tps draft depth seq %d: %d -> %d%s\n", (int) seq_id, depth_before, c.n_cur, tbl.c_str());
+                if (c.n_cur != depth_before) {
+                    SPC_TRC("tps draft depth seq %d: %d -> %d%s\n", (int) seq_id, depth_before, c.n_cur, tbl.c_str());
+                } else {
+                    SPC_TRC("tps draft stats seq %d: depth %d, ctx %.1fk, probe every %d%s\n", (int) seq_id, c.n_cur,
+                            c.ctx_now, c.explore_every(), tbl.c_str());
+                }
             }
         } else if (adaptive) {
             cap = adaptive_ctrl[seq_id].n_cur;
@@ -1976,11 +1989,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (!dparams[seq_id].drafting) {
                     continue;
                 }
-                if (round_pending[seq_id]) {
-                    tps_ctrl[seq_id].observe_time(n_last[seq_id], (float) (t_now - t_round_start[seq_id]));
+                auto & c = tps_ctrl[seq_id];
+                // the extra token of the last round is judged by this round's id_last,
+                // the target's bonus pick, but only if every verified token was accepted
+                if (shadow_tok[seq_id] >= 0 && last_accepted[seq_id] == n_last[seq_id]) {
+                    c.observe_shadow(n_last[seq_id], dparams[seq_id].id_last == shadow_tok[seq_id]);
+                }
+                shadow_tok[seq_id] = -1;
+                // a round with an extra draft step is not representative of its depth
+                if (round_pending[seq_id] && !round_shadow[seq_id]) {
+                    c.observe_time(n_last[seq_id], (float) (t_now - t_round_start[seq_id]), dparams[seq_id].n_past);
                 }
                 t_round_start[seq_id] = t_now;
                 round_pending[seq_id] = 1;
+                round_shadow[seq_id]  = 0;
             }
         }
 
@@ -2169,6 +2191,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_sampler_reset(smpls[seq_id].get());
 
             n_cap[seq_id] = draft_cap(seq_id, dp);
+            if (tps && tps_ctrl[seq_id].want_shadow(n_cap[seq_id], params.n_max) &&
+                    (dp.n_max <= 0 || n_cap[seq_id] < dp.n_max)) {
+                // one extra draft step past the verified depth; its token is split off
+                // below and judged against the bonus token next round
+                n_cap[seq_id]++;
+                round_shadow[seq_id] = 1;
+            }
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
@@ -2295,6 +2324,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (tps && round_shadow[seq_id]) {
+                // full depth reached: the last token is the unverified extra one
+                if ((int) dp.result->size() == n_cap[seq_id]) {
+                    shadow_tok[seq_id] = dp.result->back();
+                    dp.result->pop_back();
+                }
+            }
+
             n_last[seq_id] = (int) dp.result->size();
 
             // the adaptive controller decides its own depth, so the generic n_min
@@ -2316,8 +2353,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (is_other) {
                 // another speculator's draft was verified this round; its time is not ours
                 round_pending[seq_id] = 0;
+                shadow_tok[seq_id]    = -1;
             } else {
                 tps_ctrl[seq_id].observe_accept(n_last[seq_id], n_accepted);
+                last_accepted[seq_id] = n_accepted;
             }
         } else if (adaptive && !is_other) {
             const int depth_before = adaptive_ctrl[seq_id].n_cur;
