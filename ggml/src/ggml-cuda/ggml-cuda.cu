@@ -3169,6 +3169,32 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
 
         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+            // debug: GGML_CUDA_GRAPH_DIFF=1 logs the first field that breaks graph reuse
+            static const bool log_diff = getenv("GGML_CUDA_GRAPH_DIFF") != nullptr;
+            if (log_diff && !res && graph->warmup_complete) {
+                const auto & o = graph->node_props[i];
+                const ggml_tensor * a0 = &o.node;
+                const ggml_tensor * b0 = &prop.node;
+                const char * what = "other";
+                if (a0->op != b0->op)                                         what = "op";
+                else if (memcmp(a0->ne, b0->ne, sizeof(a0->ne)))              what = "ne";
+                else if (memcmp(a0->nb, b0->nb, sizeof(a0->nb)))              what = "nb";
+                else if (a0->data != b0->data)                                what = "data";
+                else if (memcmp(a0->op_params, b0->op_params, sizeof(a0->op_params))) what = "op_params";
+                else if (memcmp(a0->src, b0->src, sizeof(a0->src)))           what = "src (host ptr)";
+                else if (a0->view_src != b0->view_src)                        what = "view_src (host ptr)";
+                else if (a0->view_offs != b0->view_offs)                      what = "view_offs";
+                else if (a0->extra != b0->extra)                              what = "extra";
+                else if (a0->buffer != b0->buffer)                            what = "buffer";
+                else if (a0->flags != b0->flags)                              what = "flags";
+                else if (strncmp(a0->name, b0->name, sizeof(a0->name)))       what = "name";
+                else if (memcmp(o.node_src_data_ptrs, prop.node_src_data_ptrs, sizeof(o.node_src_data_ptrs))) what = "src data";
+                else if (memcmp(o.node_src_ne, prop.node_src_ne, sizeof(o.node_src_ne))) what = "src ne";
+                else if (memcmp(o.node_src_nb, prop.node_src_nb, sizeof(o.node_src_nb))) what = "src nb";
+                else if (memcmp(a0, b0, sizeof(ggml_tensor)))                 what = "struct padding/other";
+                GGML_LOG_INFO("cuda graph diff: node %d/%d '%s' (%s): %s, data %p -> %p\n", i, cgraph->n_nodes,
+                              b0->name, ggml_op_desc(b0), what, a0->data, b0->data);
+            }
             graph->node_props[i] = prop;
             res = true;
         }
