@@ -340,6 +340,7 @@ struct common_params_speculative_draft {
     llama_context * ctx_dft = nullptr;
 
     int32_t n_ctx = 0; // draft KV cache context size (0 = use base context size)
+    int32_t n_ubatch = 0; // draft physical batch size (0 = use base ubatch size)
 
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 

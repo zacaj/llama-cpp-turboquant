@@ -1716,6 +1716,9 @@ void common_fit_print(common_params & params) {
         if (params.speculative.draft.n_ctx > 0) {
             cparams_dft.n_ctx = params.speculative.draft.n_ctx;
         }
+        if (params.speculative.draft.n_ubatch > 0) {
+            cparams_dft.n_ubatch = std::min<uint32_t>(cparams_dft.n_ubatch, params.speculative.draft.n_ubatch);
+        }
 
         std::vector<ggml_backend_dev_t> devs_dft;
         uint32_t hp_ngl_dft = 0;

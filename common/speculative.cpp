@@ -3039,6 +3039,9 @@ common_speculative_init_result::common_speculative_init_result(
     if (params.speculative.draft.n_ctx > 0) {
         cparams.n_ctx = params.speculative.draft.n_ctx;
     }
+    if (params.speculative.draft.n_ubatch > 0) {
+        cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.speculative.draft.n_ubatch);
+    }
 
     std::string model_path;
     if (has_draft) {

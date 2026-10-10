@@ -1422,6 +1422,9 @@ private:
                 if (params_base.speculative.draft.n_ctx > 0) {
                     cparams_dft.n_ctx = params_base.speculative.draft.n_ctx;
                 }
+                if (params_base.speculative.draft.n_ubatch > 0) {
+                    cparams_dft.n_ubatch = std::min<uint32_t>(cparams_dft.n_ubatch, params_base.speculative.draft.n_ubatch);
+                }
 
                 std::vector<ggml_backend_dev_t> devs;
                 uint32_t hp_ngl = 0;
