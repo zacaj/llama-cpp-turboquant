@@ -354,6 +354,40 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
+json server_task_result_cmpl_final::llama_effective_json() const {
+    const auto & sp = generation_params.sampling;
+
+    int32_t n_reasoning = 0;
+    if (vocab != nullptr && !oaicompat_msg.reasoning_content.empty()) {
+        n_reasoning = (int32_t) common_tokenize(vocab, oaicompat_msg.reasoning_content, false, true).size();
+        n_reasoning = std::min(n_reasoning, n_decoded);
+    }
+
+    const bool budget_armed = generation_params.eff_thinking && sp.reasoning_budget_tokens >= 0 && !sp.reasoning_budget_end.empty();
+
+    return json {
+        {"sampling", json {
+            {"temperature",       sp.temp},
+            {"top_p",             sp.top_p},
+            {"top_k",             sp.top_k},
+            {"min_p",             sp.min_p},
+            {"repetition_penalty", sp.penalty_repeat},
+            {"frequency_penalty", sp.penalty_freq},
+            {"presence_penalty",  sp.penalty_present},
+            {"penalty_last_n",    sp.penalty_last_n},
+            {"seed",              sp.seed},
+        }},
+        {"max_tokens",       generation_params.n_predict < 0 ? json(nullptr) : json(generation_params.n_predict)},
+        {"thinking",         generation_params.eff_thinking},
+        {"reasoning_budget", budget_armed ? json(sp.reasoning_budget_tokens) : json(nullptr)},
+        {"reasoning_effort", generation_params.eff_reasoning_effort},
+        {"reasoning_tokens", n_reasoning},
+        {"answer_tokens",    n_decoded - n_reasoning},
+        {"prompt_tokens",    n_prompt_tokens},
+        {"context",          n_ctx},
+    };
+}
+
 json server_task_result_cmpl_final::usage_json_oaicompat() {
     return json {
         {"completion_tokens", n_decoded},
@@ -437,6 +471,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         {"system_fingerprint", std::string(llama_build_info())},
         {"object",             "chat.completion"},
         {"usage",              usage_json_oaicompat()},
+        {"llama_effective",    llama_effective_json()},
         {"id", oaicompat_cmpl_id}
     };
 
@@ -502,6 +537,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
             {"system_fingerprint", std::string(llama_build_info())},
             {"object",             "chat.completion.chunk"},
             {"usage",              usage_json_oaicompat()},
+            {"llama_effective",    llama_effective_json()},
         });
     }
 
@@ -583,6 +619,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             {"total_tokens",  n_decoded + n_prompt_tokens},
             {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
         }},
+        {"llama_effective", llama_effective_json()},
     };
 
     return res;
@@ -704,7 +741,8 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                     {"output_tokens", n_decoded},
                     {"total_tokens",  n_decoded + n_prompt_tokens},
                     {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-                }}
+                }},
+                {"llama_effective", llama_effective_json()},
             }},
         }}
     });
@@ -792,7 +830,8 @@ json server_task_result_cmpl_final::to_json_anthropic() {
             {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
             {"output_tokens", n_decoded}
         }},
-                {"id_slot", id_slot},
+        {"llama_effective", llama_effective_json()},
+        {"id_slot", id_slot},
         {"timings", timings.to_json()}
     };
 
@@ -978,7 +1017,8 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
             {"usage", {
                 {"output_tokens", n_decoded}
             }},
-                        {"id_slot", id_slot},
+            {"llama_effective", llama_effective_json()},
+            {"id_slot", id_slot},
             {"timings", timings.to_json()}
         }}
     });

@@ -111,6 +111,10 @@ struct task_params {
     std::string        oaicompat_model;
     std::string        oaicompat_cmpl_id;
 
+    // resolved by the chat template step, reported back in llama_effective
+    bool               eff_thinking         = false;
+    std::string        eff_reasoning_effort = "model default";
+
     // realtime control (SERVER_TASK_TYPE_CONTROL)
     server_control_action control_action = SERVER_CONTROL_ACTION_NONE;
     std::string           control_cmpl_id;
@@ -433,6 +437,10 @@ struct server_task_result_cmpl_final : server_task_result {
 
     task_params generation_params;
 
+    // for llama_effective: slot context size, and vocab to count reasoning tokens
+    int32_t n_ctx = 0;
+    const llama_vocab * vocab = nullptr;
+
     // response formatting
     bool               verbose  = false;
     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
@@ -466,6 +474,9 @@ struct server_task_result_cmpl_final : server_task_result {
     json to_json_non_oaicompat();
 
     json usage_json_oaicompat();
+
+    // values the engine actually used for this request, as a non-standard extension
+    json llama_effective_json() const;
 
     json to_json_oaicompat();
 
