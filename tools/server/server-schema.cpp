@@ -380,6 +380,15 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("reasoning_control", params.sampling.reasoning_control))
         ->set_desc("Create the budget sampler on demand so reasoning can be ended at runtime"));
 
+    add((new field_bool("llama_thinking", params.eff_thinking))
+        ->set_desc("Internal: whether the chat template enabled thinking"));
+
+    add((new field_str("llama_reasoning_effort"))
+        ->set_desc("Internal: reasoning effort the chat template ran with")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.eff_reasoning_effort = data.at("llama_reasoning_effort").get<std::string>();
+        }));
+
     add((new field_num("reasoning_budget_tokens", params.sampling.reasoning_budget_tokens))
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));

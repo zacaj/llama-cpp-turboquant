@@ -2565,6 +2565,8 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+        res->n_ctx             = slot.n_ctx;
+        res->vocab             = vocab;
 
         if (server_reqlog::get().enabled()) {
             server_reqlog::request rl;

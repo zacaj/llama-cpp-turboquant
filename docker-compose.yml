@@ -20,7 +20,7 @@ services:
                           capabilities:
                               - gpu
         ipc: host
-        restart: unless-stopped
+        restart: "no"
         gpus: all
         runtime: nvidia
         # direct access, bypassing prompt-logger/prompt-router proxies (web UI + API):
@@ -32,6 +32,7 @@ services:
             - /mnt/2508/Archive:/models3
             - /mnt/2508/Backup:/models4
             - /mnt/2508/Downloads 2:/models5
+            - /mnt/Desktop-S980:/models6:ro   # main PC's NFS share (Flash-Next n-gram table read on demand)
             - ./data/logs:/logs
             - ./data/cache:/cache
         environment:
@@ -2026,7 +2027,7 @@ services:
             - LOG_RESPONSES=true
         depends_on:
             - llama-cpp
-        restart: unless-stopped
+        restart: "no"
 
     prompt-router:
         image: python:3-slim
@@ -2042,4 +2043,4 @@ services:
             - NO_LOG=true
         depends_on:
             - llama-cpp
-        restart: unless-stopped
+        restart: "no"
