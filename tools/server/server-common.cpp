@@ -1694,6 +1694,22 @@ json oaicompat_chat_params_parse(
 
     llama_params["prompt"] = out_session.prompt().str();
 
+    // what the template actually ran with, echoed back in llama_effective
+    {
+        const bool thinking = inputs.enable_thinking && chat_params.supports_thinking;
+        std::string effort = "none";
+        if (thinking) {
+            effort = "model default";
+            auto it = inputs.chat_template_kwargs.find("reasoning_effort");
+            if (it != inputs.chat_template_kwargs.end()) {
+                auto parsed = json::parse(it->second, nullptr, false);
+                effort = parsed.is_string() ? parsed.get<std::string>() : it->second;
+            }
+        }
+        llama_params["llama_thinking"]         = thinking;
+        llama_params["llama_reasoning_effort"] = effort;
+    }
+
     // Reasoning budget: pass parameters through to sampling layer
     {
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",

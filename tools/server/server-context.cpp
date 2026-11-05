@@ -2451,6 +2451,8 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+        res->n_ctx             = slot.n_ctx;
+        res->vocab             = vocab;
 
         queue_results.send(std::move(res));
     }
