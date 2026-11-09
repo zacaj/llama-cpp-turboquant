@@ -121,6 +121,8 @@ if (CUDAToolkit_FOUND)
         # Keep in sync with ggml_cuda_fa_kv_pair_supported and the vec dispatch table in fattn.cu.
         add_compile_definitions(GGML_CUDA_FA_USEFUL_QUANTS)
         list(APPEND GGML_SOURCES_CUDA
+            # f16/f16 partial case is called directly by the kv-stream runtime in fattn.cu
+            template-instances/fattn-vec-instance-f16-f16.cu
             # K=q8_0 (8.0 bpw)
             template-instances/fattn-vec-instance-q8_0-q8_0.cu
             template-instances/fattn-vec-instance-q8_0-q6_0.cu
@@ -168,6 +170,8 @@ if (CUDAToolkit_FOUND)
         # To add more combos (f16, bf16, etc.), build with -DGGML_CUDA_FA_ALL_QUANTS=ON.
         list(APPEND GGML_SOURCES_CUDA
             # K=q8_0 (8.0 bpw)
+            # f16/f16 partial case is called directly by the kv-stream runtime in fattn.cu
+            template-instances/fattn-vec-instance-f16-f16.cu
             template-instances/fattn-vec-instance-q8_0-q8_0.cu
             template-instances/fattn-vec-instance-f16-q8_0.cu
             template-instances/fattn-vec-instance-q8_0-f16.cu
