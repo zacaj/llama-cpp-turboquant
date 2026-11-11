@@ -3,6 +3,7 @@
 #include "vecdotq.cuh"
 
 #include "mmq.cuh"
+#include "tqp.cuh"
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q1_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -2018,5 +2019,63 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         x_u32_scale[i*sram_stride] = get_int_b4(bxi->d, 0);
+    }
+}
+
+// TQP5/6/7: a 128-weight block is TQP_LANES lanes of 16 weights, each requantized to int8 with one
+// scale (the Q8_0_16 tile layout of IQ2_XS). From Strata third_party/ggml-tq/tq-mmq-tiles.cuh (MIT).
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_tqp(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int K           = tqp_k(type);
+    typedef typename tqp_block<K>::type block_t;
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(type, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    static_assert(MMQ_ITER_K % QK_TQP == 0, "bad MMQ_ITER_K");
+    constexpr int threads_per_row = (MMQ_ITER_K / QK_TQP) * TQP_LANES;
+    static_assert(warp_size % threads_per_row == 0, "bad warp size");
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+    const int kbx  = kqsx / TQP_LANES;
+    const int lane = kqsx % TQP_LANES;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_t * bxi = (const block_t *) x + kbx0 + i*stride + kbx;
+
+        int q[4];
+        const float dq = tqp_lane_to_q8<K>(bxi, lane, q);
+
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride + 4*kqsx + k] = q[k];
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 4*kqsx + k] = q[k];
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride                             + kqsx] = dq;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + kqsx] = dq;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }

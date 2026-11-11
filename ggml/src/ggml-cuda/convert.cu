@@ -1,6 +1,7 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
 #include "turbo-quant.cuh"
+#include "tqp.cuh"
 
 #include <cstdint>
 
@@ -771,6 +772,12 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_PQ2_0:
             return dequantize_block_cont_cuda<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>;
+        case GGML_TYPE_TQP5:
+            return dequantize_row_tqp_cuda<5>;
+        case GGML_TYPE_TQP6:
+            return dequantize_row_tqp_cuda<6>;
+        case GGML_TYPE_TQP7:
+            return dequantize_row_tqp_cuda<7>;
         case GGML_TYPE_PTQ1_0:
 #if !defined(GGML_USE_HIP)
             return dequantize_row_ptq1_0_cuda;
@@ -842,6 +849,12 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_PQ2_0:
             return dequantize_block_cont_cuda<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>;
+        case GGML_TYPE_TQP5:
+            return dequantize_row_tqp_cuda<5>;
+        case GGML_TYPE_TQP6:
+            return dequantize_row_tqp_cuda<6>;
+        case GGML_TYPE_TQP7:
+            return dequantize_row_tqp_cuda<7>;
         case GGML_TYPE_PTQ1_0:
 #if !defined(GGML_USE_HIP)
             return dequantize_row_ptq1_0_cuda;
@@ -932,6 +945,12 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_PQ2_0:
             return dequantize_block_cont_cuda<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>;
+        case GGML_TYPE_TQP5:
+            return dequantize_row_tqp_cuda<5>;
+        case GGML_TYPE_TQP6:
+            return dequantize_row_tqp_cuda<6>;
+        case GGML_TYPE_TQP7:
+            return dequantize_row_tqp_cuda<7>;
         case GGML_TYPE_PTQ1_0:
 #if !defined(GGML_USE_HIP)
             return dequantize_row_ptq1_0_cuda;
