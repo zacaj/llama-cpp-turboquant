@@ -855,7 +855,9 @@ json server_task_result_cmpl_final::to_json_anthropic() {
             {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
             {"output_tokens", n_decoded}
         }},
-        {"llama_effective", llama_effective_json()}
+        {"llama_effective", llama_effective_json()},
+        {"id_slot", id_slot},
+        {"timings", timings.to_json()}
     };
 
     return res;
@@ -1036,7 +1038,9 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
             {"usage", {
                 {"output_tokens", n_decoded}
             }},
-            {"llama_effective", llama_effective_json()}
+            {"llama_effective", llama_effective_json()},
+            {"id_slot", id_slot},
+            {"timings", timings.to_json()}
         }}
     });
 
