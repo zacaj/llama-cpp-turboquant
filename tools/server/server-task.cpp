@@ -791,7 +791,9 @@ json server_task_result_cmpl_final::to_json_anthropic() {
             {"cache_read_input_tokens", n_prompt_tokens_cache},
             {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
             {"output_tokens", n_decoded}
-        }}
+        }},
+                {"id_slot", id_slot},
+        {"timings", timings.to_json()}
     };
 
     return res;
@@ -971,7 +973,9 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
             }},
             {"usage", {
                 {"output_tokens", n_decoded}
-            }}
+            }},
+                        {"id_slot", id_slot},
+            {"timings", timings.to_json()}
         }}
     });
 
