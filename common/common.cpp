@@ -2334,22 +2334,26 @@ void common_prompt_checkpoint::load_tgt(
     }
 }
 
-void common_prompt_checkpoint::load_dft(
+bool common_prompt_checkpoint::load_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) const {
     if (ctx == nullptr) {
-        return;
+        return true;
     }
 
     if (data_dft.empty()) {
-        return;
+        return true;
     }
 
+    // draft state is only a speed-up: report a failed restore instead of aborting
     const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags);
     if (n != data_dft.size()) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_dft.size(), n);
+        LOG_WRN("%s: draft checkpoint restore failed: expected %zu bytes, got %zu\n", __func__, data_dft.size(), n);
+        return false;
     }
+
+    return true;
 }
 
 void common_prompt_checkpoint::clear_tgt() {

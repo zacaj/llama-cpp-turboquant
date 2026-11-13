@@ -1420,7 +1420,8 @@ private:
                 cparams_dft.n_rs_seq = 0;
 
                 if (params_base.speculative.draft.n_ctx > 0) {
-                    cparams_dft.n_ctx = params_base.speculative.draft.n_ctx;
+                    // --spec-draft-ctx-size is per slot
+                    cparams_dft.n_ctx = params_base.speculative.draft.n_ctx * std::max(1, params_base.n_parallel);
                 }
                 if (params_base.speculative.draft.n_ubatch > 0) {
                     cparams_dft.n_ubatch = std::min<uint32_t>(cparams_dft.n_ubatch, params_base.speculative.draft.n_ubatch);
@@ -3721,7 +3722,10 @@ private:
 
             if (ctx_dft) {
                 if (use_ckpt_dft) {
-                    ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    if (!ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                        SLT_WRN(slot, "%s", "draft checkpoint restore failed, clearing draft state for this slot\n");
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                    }
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -4030,7 +4034,10 @@ private:
                                     if (!do_reset) {
                                         // restore the context checkpoint
                                         it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        if (!it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                            SLT_WRN(slot, "%s", "draft checkpoint restore failed, clearing draft state for this slot\n");
+                                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                        }
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
@@ -4594,8 +4601,12 @@ private:
 
                         ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
-                        if (slot.ctx_dft) {
-                            ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        // same rule as the drafting path: only restore the draft if it cannot seq_rm a range
+                        if (slot.ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+                            if (!ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                SLT_WRN(slot, "%s", "draft checkpoint restore failed, clearing draft state for this slot\n");
+                                llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, -1, -1);
+                            }
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);

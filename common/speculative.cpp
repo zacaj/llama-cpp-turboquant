@@ -1852,14 +1852,61 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // before they exceed the draft KV capacity
             const uint32_t n_ctx_dft = llama_n_ctx(ctx_dft);
             if (n_ctx_dft < llama_n_ctx(ctx_tgt)) {
-                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                    if (pos_max >= 0 && pos_max + n_tokens >= (llama_pos) n_ctx_dft) {
-                        const llama_pos n_used  = pos_max + 1;
-                        const llama_pos n_need  = n_used + n_tokens - (llama_pos) n_ctx_dft;
-                        const llama_pos n_evict = std::max(n_need, (llama_pos)(n_ctx_dft / 2));
-                        const llama_pos p_min   = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p_min, p_min + n_evict);
+                llama_memory_t mem = llama_get_memory(ctx_dft);
+
+                // with n_seq > 1 the draft KV pool is shared, so account for every sequence
+                std::vector<int32_t> n_in(n_seq, 0);
+                for (int k = 0; k < n_tokens; ++k) {
+                    const llama_seq_id s = batch_in.seq_id[k][0];
+                    if (s >= 0 && s < (llama_seq_id) n_seq) {
+                        n_in[s]++;
+                    }
+                }
+
+                auto seq_used = [&](llama_seq_id s) -> llama_pos {
+                    const llama_pos p0 = llama_memory_seq_pos_min(mem, s);
+                    const llama_pos p1 = llama_memory_seq_pos_max(mem, s);
+                    return (p0 < 0 || p1 < 0) ? 0 : p1 - p0 + 1;
+                };
+
+                const uint32_t n_ctx_per_seq = llama_n_ctx_seq(ctx_dft);
+                const bool     unified       = n_ctx_per_seq >= n_ctx_dft;
+
+                // each seq keeps to an equal share of the pool (minus draft-step headroom), so
+                // one slot cannot starve another and a seq's own checkpoint always fits back
+                const llama_pos headroom = this->params.n_max + 1;
+                const llama_pos share    = (llama_pos) (unified ? n_ctx_dft / std::max<uint32_t>(1, n_seq) : n_ctx_per_seq);
+                const llama_pos cap      = std::max<llama_pos>(share - headroom, share / 2);
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    const llama_pos used = seq_used(s);
+                    if (n_in[s] > 0 && used > 0 && used + n_in[s] > cap) {
+                        const llama_pos n_evict = std::min(used, std::max(used + n_in[s] - cap, cap / 2));
+                        const llama_pos p_min   = llama_memory_seq_pos_min(mem, s);
+                        llama_memory_seq_rm(mem, s, p_min, p_min + n_evict);
+                    }
+                }
+
+                // safety net for the whole pool: evict idle seqs first, then active ones
+                if (unified && n_seq > 1) {
+                    llama_pos total = (llama_pos) n_seq * headroom;
+                    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                        total += seq_used(s);
+                    }
+                    for (int pass = 0; pass < 2 && total + n_tokens >= (llama_pos) n_ctx_dft; ++pass) {
+                        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq && total + n_tokens >= (llama_pos) n_ctx_dft; ++s) {
+                            if ((pass == 0) != (n_in[s] == 0)) {
+                                continue; // pass 0: idle seqs, pass 1: active seqs
+                            }
+                            const llama_pos used = seq_used(s);
+                            if (used <= 0) {
+                                continue;
+                            }
+                            const llama_pos n_need  = total + n_tokens - (llama_pos) n_ctx_dft + 1;
+                            const llama_pos n_evict = std::min(used, std::max(n_need, used / 2));
+                            const llama_pos p_min   = llama_memory_seq_pos_min(mem, s);
+                            llama_memory_seq_rm(mem, s, p_min, p_min + n_evict);
+                            total -= n_evict;
+                        }
                     }
                 }
             }
@@ -3037,7 +3084,8 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.ctx_other = ctx_tgt;
 
     if (params.speculative.draft.n_ctx > 0) {
-        cparams.n_ctx = params.speculative.draft.n_ctx;
+        // --spec-draft-ctx-size is per slot
+        cparams.n_ctx = params.speculative.draft.n_ctx * std::max(1, params.n_parallel);
     }
     if (params.speculative.draft.n_ubatch > 0) {
         cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.speculative.draft.n_ubatch);

@@ -1714,7 +1714,8 @@ void common_fit_print(common_params & params) {
         cparams_dft.n_rs_seq = 0;
 
         if (params.speculative.draft.n_ctx > 0) {
-            cparams_dft.n_ctx = params.speculative.draft.n_ctx;
+            // --spec-draft-ctx-size is per slot
+            cparams_dft.n_ctx = params.speculative.draft.n_ctx * std::max(1, params.n_parallel);
         }
         if (params.speculative.draft.n_ubatch > 0) {
             cparams_dft.n_ubatch = std::min<uint32_t>(cparams_dft.n_ubatch, params.speculative.draft.n_ubatch);

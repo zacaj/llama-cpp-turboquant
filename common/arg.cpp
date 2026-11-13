@@ -4211,7 +4211,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-ctx-size"}, "N",
-        string_format("draft KV cache context size (0 = use base context size, default: %d)", params.speculative.draft.n_ctx),
+        string_format("draft KV cache context size per slot; total is N * --parallel (0 = use base context size, default: %d)", params.speculative.draft.n_ctx),
         [](common_params & params, int value) {
             params.speculative.draft.n_ctx = value;
         }
