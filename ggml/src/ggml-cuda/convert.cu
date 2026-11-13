@@ -778,6 +778,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_tqp_cuda<6>;
         case GGML_TYPE_TQP7:
             return dequantize_row_tqp_cuda<7>;
+        case GGML_TYPE_TQP8:
+            return dequantize_row_tqp_cuda<8>;
         case GGML_TYPE_PTQ1_0:
 #if !defined(GGML_USE_HIP)
             return dequantize_row_ptq1_0_cuda;
@@ -855,6 +857,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_tqp_cuda<6>;
         case GGML_TYPE_TQP7:
             return dequantize_row_tqp_cuda<7>;
+        case GGML_TYPE_TQP8:
+            return dequantize_row_tqp_cuda<8>;
         case GGML_TYPE_PTQ1_0:
 #if !defined(GGML_USE_HIP)
             return dequantize_row_ptq1_0_cuda;
@@ -951,6 +955,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_tqp_cuda<6>;
         case GGML_TYPE_TQP7:
             return dequantize_row_tqp_cuda<7>;
+        case GGML_TYPE_TQP8:
+            return dequantize_row_tqp_cuda<8>;
         case GGML_TYPE_PTQ1_0:
 #if !defined(GGML_USE_HIP)
             return dequantize_row_ptq1_0_cuda;

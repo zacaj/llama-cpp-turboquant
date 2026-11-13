@@ -1,6 +1,6 @@
 #pragma once
 
-// TQP5/6/7 pair-trellis weights (agentionai Gyro-L): decode and MMVQ dot.
+// TQP5/6/7/8 pair-trellis weights (agentionai Gyro-L): decode and MMVQ dot.
 // Ported from Strata third_party/ggml-tq/tq.cuh (MIT), derived from agentionai/llama.cpp.
 // A 128-weight block is 8 lanes of 8 steps; step t gives weights 2t, 2t+1.
 
@@ -14,6 +14,7 @@ template <int K> struct tqp_block;
 template <> struct tqp_block<5> { typedef block_tqp5 type; };
 template <> struct tqp_block<6> { typedef block_tqp6 type; };
 template <> struct tqp_block<7> { typedef block_tqp7 type; };
+template <> struct tqp_block<8> { typedef block_tqp8 type; };
 
 // 15-bit states of steps 8l..8l+7. Step t's window starts at stream bit (63 - t)*K, so the lane's
 // steps lie in the bits from S = (56 - 8l)*K; r = S & 15 is 0 or 8 and five u16 words cover them.
@@ -29,6 +30,16 @@ static __device__ __forceinline__ void tqp_states8(const uint8_t * qs, const int
     const int wi3 = wb + 3 >= nwords ? wb + 3 - nwords : wb + 3;
     uint64_t v = (uint64_t) qs16[wb] | ((uint64_t) qs16[wi1] << 16) |
                  ((uint64_t) qs16[wi2] << 32) | ((uint64_t) qs16[wi3] << 48);
+    if constexpr (K == 8) {
+        // r is always 0 here, but the 8 states span 7*8 + 15 = 71 bits: step 8l's top 7 bits come from word 4
+        const int wi4 = wb + 4 >= nwords ? wb + 4 - nwords : wb + 4;
+        s[0] = (uint32_t) ((v >> 56) | ((uint64_t) qs16[wi4] << 8)) & TQ_STATE_MASK;
+#pragma unroll
+        for (int j = 1; j < TQP_STEPS_LANE; ++j) {
+            s[j] = (uint32_t) (v >> ((7 - j)*K)) & TQ_STATE_MASK;
+        }
+        return;
+    }
     v >>= r;
     if constexpr (8 + 7*K + 15 > 64) {
         const int wi4 = wb + 4 >= nwords ? wb + 4 - nwords : wb + 4;
@@ -45,11 +56,11 @@ static __device__ __forceinline__ uint32_t tqp_point(const uint32_t s) {
 }
 
 static constexpr __host__ __device__ bool ggml_cuda_type_is_tqp(ggml_type type) {
-    return type == GGML_TYPE_TQP5 || type == GGML_TYPE_TQP6 || type == GGML_TYPE_TQP7;
+    return type == GGML_TYPE_TQP5 || type == GGML_TYPE_TQP6 || type == GGML_TYPE_TQP7 || type == GGML_TYPE_TQP8;
 }
 
 static constexpr __host__ __device__ int tqp_k(ggml_type type) {
-    return type == GGML_TYPE_TQP5 ? 5 : type == GGML_TYPE_TQP6 ? 6 : 7;
+    return type == GGML_TYPE_TQP5 ? 5 : type == GGML_TYPE_TQP6 ? 6 : type == GGML_TYPE_TQP7 ? 7 : 8;
 }
 
 // lane l of block x as 16 int8 weights (4 packed ints, weight order); returns the scale: w ~= scale * q
@@ -98,6 +109,10 @@ static __device__ float vec_dot_tqp6_q8_1(const void * __restrict__ vbq, const b
 }
 static __device__ float vec_dot_tqp7_q8_1(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
     return vec_dot_tqp_q8_1<7>(vbq, bq8_1, kbx, iqs);
+}
+
+static __device__ float vec_dot_tqp8_q8_1(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_tqp_q8_1<8>(vbq, bq8_1, kbx, iqs);
 }
 
 #define VDR_TQP_Q8_1_MMVQ 4

@@ -450,7 +450,8 @@ extern "C" {
         GGML_TYPE_TQP5    = 147, // pair trellis, K=5: 2.625 bpw, group 128
         GGML_TYPE_TQP6    = 148, // pair trellis, K=6: 3.125 bpw
         GGML_TYPE_TQP7    = 149, // pair trellis, K=7: 3.625 bpw
-        GGML_TYPE_COUNT   = 150,
+        GGML_TYPE_TQP8    = 150, // pair trellis, K=8: 4.125 bpw (Strata's experimental files use 228)
+        GGML_TYPE_COUNT   = 151,
     };
 
     // precision

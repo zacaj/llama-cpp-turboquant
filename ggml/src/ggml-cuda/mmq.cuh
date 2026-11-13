@@ -95,6 +95,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7:
+        case GGML_TYPE_TQP8:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
@@ -420,7 +421,8 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_IQ2_XS:  return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
-        case GGML_TYPE_TQP7:    return MMQ_DP4A_TXS_Q8_0_16;
+        case GGML_TYPE_TQP7:
+        case GGML_TYPE_TQP8:    return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ2_S:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_TQ4_1S:  return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ3_XXS: return MMQ_DP4A_TXS_Q8_0;
@@ -672,6 +674,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             case GGML_TYPE_TQP5:
             case GGML_TYPE_TQP6:
             case GGML_TYPE_TQP7:
+            case GGML_TYPE_TQP8:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_IQ2_XS_Q8_1_MMQ,
                     ggml_cuda_mmq_load_tiles_tqp<type, J, fallback>,
@@ -863,6 +866,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7:
+        case GGML_TYPE_TQP8:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_tqp<type, J, fallback>,
@@ -1653,6 +1657,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_TQ4_1S);
 extern DECL_MMQ_CASE(GGML_TYPE_TQP5);
 extern DECL_MMQ_CASE(GGML_TYPE_TQP6);
 extern DECL_MMQ_CASE(GGML_TYPE_TQP7);
+extern DECL_MMQ_CASE(GGML_TYPE_TQP8);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q3_K);

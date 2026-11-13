@@ -224,7 +224,7 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0/64 + (QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5, "wrong ptq1_0 block size/padding");
 
-// TQP5 / TQP6 / TQP7: Agention "Gyro-L" pair trellis (QTIP-style bitshift trellis), ggml ids 147-149.
+// TQP5 / TQP6 / TQP7 / TQP8: Agention "Gyro-L" pair trellis (QTIP-style bitshift trellis), ggml ids 147-150.
 // Ported from Strata (third_party/ggml/ggml-common-tq.h, MIT), which carries agentionai/llama.cpp's definition.
 // 128 weights = 64 steps of 2 weights.  qs is a circular LSB-first stream of 64*K bits; step t's 15-bit state is
 // the window at bit (63 - t)*K.  Weights 2t, 2t+1 = d * tq_lut_f16[2p], tq_lut_f16[2p+1] with
@@ -246,6 +246,11 @@ typedef struct {
     uint8_t   qs[8*7]; // 64 steps x 7 bits
 } block_tqp7;
 static_assert(sizeof(block_tqp7) == 58, "wrong tqp7 block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t   qs[8*8]; // 64 steps x 8 bits
+} block_tqp8;
+static_assert(sizeof(block_tqp8) == 66, "wrong tqp8 block size/padding");
 
 #define QK4_0 32
 typedef struct {

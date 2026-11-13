@@ -2545,6 +2545,9 @@ void dequantize_row_tqp6(const block_tqp6 * GGML_RESTRICT x, float * GGML_RESTRI
 void dequantize_row_tqp7(const block_tqp7 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     dequantize_row_tqp_impl((const uint8_t *) x, y, k, 7);
 }
+void dequantize_row_tqp8(const block_tqp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl((const uint8_t *) x, y, k, 8);
+}
 
 size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     (void)quant_weights; // ternary codes come from the weights themselves; an imatrix has no role
@@ -6005,6 +6008,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQP7:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp7, data, nb);
+            } break;
+        case GGML_TYPE_TQP8:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp8, data, nb);
             } break;
         case GGML_TYPE_Q4_0:
             {

@@ -5036,6 +5036,7 @@ class GGMLQuantizationType(IntEnum):
     TQP5    = 147
     TQP6    = 148
     TQP7    = 149
+    TQP8    = 150
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -5244,6 +5245,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.TQP5:    (128, 2 + 40),
     GGMLQuantizationType.TQP6:    (128, 2 + 48),
     GGMLQuantizationType.TQP7:    (128, 2 + 56),
+    GGMLQuantizationType.TQP8:    (128, 2 + 64),
 }
 
 
