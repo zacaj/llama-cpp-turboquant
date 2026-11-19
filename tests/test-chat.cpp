@@ -8772,6 +8772,20 @@ static void test_msg_diffs_compute() {
         assert_equals({ diff }, common_chat_msg_diff::compute_diffs(msg1, msg2));
     }
     {
+        // dangling `\` in partial tool args is dropped by the next parse (invalid escape `\'`)
+        common_chat_msg msg1;
+        msg1.tool_calls.push_back({ "bash", "{\"command\":\"echo '{{.X}}\\", "" });
+
+        common_chat_msg msg2;
+        msg2.tool_calls.push_back({ "bash", "{\"command\":\"echo '{{.X}}'", "" });
+
+        common_chat_msg_diff diff;
+        diff.tool_call_index           = 0;
+        diff.tool_call_delta.arguments = "'";
+
+        assert_equals({ diff }, common_chat_msg_diff::compute_diffs(msg1, msg2));
+    }
+    {
         common_chat_msg msg0;
 
         common_chat_msg msg1;

@@ -66,6 +66,10 @@ static std::string string_diff(const std::string & last, const std::string & cur
             // and the current ended on a stop word (erased).
             return "";
         }
+        // invalid JSON escape like `\'`: partial parse keeps the lone `\`, final parse drops it
+        if (last.back() == '\\' && string_starts_with(current, last.substr(0, last.size() - 1))) {
+            return current.substr(last.size() - 1);
+        }
         throw std::runtime_error("Invalid diff: '" + last + "' not found at start of '" + current + "'");
     }
     return current.substr(last.size());
