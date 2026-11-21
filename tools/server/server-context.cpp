@@ -2096,7 +2096,7 @@ private:
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
-        if (slot.task->params.return_tokens) {
+        if (slot.task->params.return_tokens || server_reqlog::get().raw_enabled()) {
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
@@ -2367,6 +2367,26 @@ private:
         // keep copy of last generated text for debugging purposes
         if (slots_debug) {
             slot.debug_generated_text = slot.generated.text;
+        }
+
+        // raw dump must happen before generated_text/tokens are moved into the result below
+        if (server_reqlog::get().raw_enabled()) {
+            json raw = {
+                {"response_id",       slot.task->params.oaicompat_cmpl_id},
+                {"model",             server_reqlog::get().model_name},
+                {"config",            server_reqlog::get().config_id},
+                {"n_prompt_tokens",   slot.task->n_tokens()},
+                {"stop_type",         (int) slot.stop}, // stop_type enum: 0 none, 1 eos, 2 word, 3 limit
+                {"stopping_word",     slot.stopping_word},
+                {"truncated",         slot.truncated},
+                {"text",              slot.generated.text},
+                {"tokens",            slot.generated_tokens},
+            };
+            if (server_reqlog::get().raw_level >= 2) {
+                raw["prompt_tokens"] = slot.task->tokens.get_text_tokens();
+            }
+            server_reqlog::get().log_raw(slot.task->params.oaicompat_cmpl_id,
+                                         raw.dump(-1, ' ', false, json::error_handler_t::replace));
         }
 
         // in stream mode, content and tokens are already in last partial chunk

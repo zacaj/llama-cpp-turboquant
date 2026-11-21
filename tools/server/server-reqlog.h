@@ -10,6 +10,15 @@
 //   server-requests.tsv  one row per finished completion: timestamp, config, model, response_id,
 //                        then stats (pe/tg/draft/... named as in the bench TSV).
 //
+// Optional raw completion dump, LLAMA_REQ_LOG_RAW=1 (or 2):
+//
+//   raw/<response_id>.json  the completion exactly as the model emitted it, before the
+//                           reasoning/tool-call parser splits it up: raw text (with think tags,
+//                           tool-call markup) plus generated token ids. Level 2 also stores the
+//                           rendered prompt token ids (large for agent traffic, ~6 bytes/token).
+//                           Meant for draft-model distillation data, where the flattened text
+//                           prompt-logger keeps is not enough.
+//
 // `config` is an FNV-1a hash of the flag set, so identical launches share an id and a request
 // row joins to server-configs.tsv on it. `response_id` is the chatcmpl-/msg_ id the client sees,
 // which is what prompt-logger records to join against its prompt dumps.
@@ -21,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <sys/stat.h>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -33,6 +43,7 @@ struct server_reqlog {
     std::string config_id;
     std::string model_name;
     std::mutex  mtx;
+    int         raw_level = 0;    // LLAMA_REQ_LOG_RAW
     int         argc = 0;
     char **     argv = nullptr;   // stashed by server.cpp before the model loads
 
@@ -106,6 +117,12 @@ struct server_reqlog {
         if (!env || !*env) return;
         dir = env;
         model_name = basename_of(model_path);
+        if (const char * raw = getenv("LLAMA_REQ_LOG_RAW")) {
+            raw_level = atoi(raw);
+            if (raw_level > 0) {
+                mkdir((dir + "/raw").c_str(), 0755);
+            }
+        }
 
         std::vector<std::pair<std::string, std::string>> row;
         for (int i = 1; argv && i < argc; i++) {
@@ -215,6 +232,22 @@ struct server_reqlog {
         char buf[32];
         snprintf(buf, sizeof(buf), f, v);
         return buf;
+    }
+
+    bool raw_enabled() const { return enabled() && raw_level > 0; }
+
+    // body is pre-serialized JSON (this header stays free of the json dependency)
+    void log_raw(const std::string & response_id, const std::string & body) {
+        if (!raw_enabled() || response_id.empty()) return;
+        std::string name = response_id;
+        for (char & c : name) {
+            if (c == '/' || c == '\\') c = '_';
+        }
+        const std::string path = dir + "/raw/" + name + ".json";
+        FILE * f = fopen(path.c_str(), "w");
+        if (!f) return;
+        fwrite(body.data(), 1, body.size(), f);
+        fclose(f);
     }
 
     void log_request(const request & r) {
