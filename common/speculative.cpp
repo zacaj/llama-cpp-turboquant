@@ -1370,6 +1370,21 @@ public:
     }
 };
 
+// softmax probability of id under the raw logits of output i, used as the draft confidence
+static float draft_token_prob(llama_context * ctx, int32_t i, llama_token id) {
+    const float * logits = llama_get_logits_ith(ctx, i);
+    if (logits == nullptr) {
+        return 1.0f;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const float lmax = *std::max_element(logits, logits + n_vocab);
+    double sum = 0.0;
+    for (int k = 0; k < n_vocab; ++k) {
+        sum += std::exp(logits[k] - lmax);
+    }
+    return (float) (std::exp(logits[id] - lmax) / sum);
+}
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -1387,6 +1402,40 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<float>        block_state;
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
+
+    // p_min without a confidence head (Inkling2): cut the draft on the token's probability under the raw logits
+    bool conf_from_logits = false;
+
+    // adaptive drafting (Inkling2, env LLAMA_SPEC_ADAPT): two states only (full draft or paused), because every
+    // change of the verification batch size forces a graph rebuild (~25 ms on a 12k node graph)
+    struct adapt_state {
+        float   rate   = 0.5f;
+        int32_t last_n = 0;
+        int32_t n_seen = 0;
+        int32_t paused = 0;
+    };
+    std::vector<adapt_state> adapt;
+    bool  adapt_on  = false;
+    float adapt_min = 0.33f;
+
+    // false while the sequence is paused
+    bool adapt_drafting(llama_seq_id seq_id) {
+        if (!adapt_on) {
+            return true;
+        }
+        auto & a = adapt[seq_id];
+        if (a.paused > 0) {
+            if (--a.paused == 0) {
+                a = {};
+            }
+            return false;
+        }
+        if (a.n_seen >= 8 && a.rate < adapt_min) {
+            a.paused = 64;
+            return false;
+        }
+        return true;
+    }
 
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
@@ -1417,10 +1466,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             const bool has_conf =
                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
                 std::strcmp(buf, "true") == 0;
-            if (!has_conf) {
+            conf_from_logits = !has_conf && has_markov_context;
+            if (!has_conf && !conf_from_logits) {
                 throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
             }
         }
+
+        if (const char * env = std::getenv("LLAMA_SPEC_ADAPT"); env && has_markov_context) {
+            const float v = (float) std::atof(env);
+            adapt_on  = v > 0.0f;
+            adapt_min = v > 0.0f && v < 1.0f ? v : 0.33f;
+        }
+        adapt.resize(n_seq);
 
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
@@ -1429,7 +1486,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         // the context state is read back from h_nextn at every injected row
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !conf_from_logits, // the raw logits are needed on the host
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1471,8 +1528,23 @@ public:
         if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             draw_seed[seq_id] = -1;
         }
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            adapt[seq_id] = {};
+        }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (!adapt_on) {
+            return;
+        }
+        auto & a = adapt[seq_id];
+        if (a.last_n > 0) {
+            a.rate = 0.85f*a.rate + 0.15f*std::min(1.0f, (float) n_accepted / a.last_n);
+            a.n_seen++;
+        }
+        a.last_n = 0;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1500,8 +1572,12 @@ public:
                 continue;
             }
 
+            if (!adapt_drafting(seq_id)) {
+                continue;
+            }
+
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+            sampled[seq_id] = has_markov_context && !conf_from_logits && params.probabilistic && dp.result_q && dp.temp > 0.0f;
             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
@@ -1518,6 +1594,10 @@ public:
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
             if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
                 continue;
+            }
+
+            if (adapt_on) {
+                adapt[seq_id].last_n = n_draft;
             }
 
             i_block_beg[seq_id] = batch.size();
@@ -1595,7 +1675,7 @@ public:
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            const float * conf = params.p_min > 0.0f && !conf_from_logits ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
@@ -1614,6 +1694,10 @@ public:
                 }
 
                 const llama_token id = cur_p->data[0].id;
+
+                if (conf_from_logits && draft_token_prob(ctx_dft, idx, id) < params.p_min) {
+                    break;
+                }
 
                 common_sampler_accept(smpl, id, true);
 
