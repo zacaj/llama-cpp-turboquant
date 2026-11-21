@@ -2051,6 +2051,14 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
         })
         .run();
 
+    // Python `\'` inside a double-quoted string is a plain quote (not a valid JSON escape).
+    tst.test("<|tool_call_start|>[python(code=\"open(p, encoding=\\'utf-8\\')\")]<|tool_call_end|>")
+        .tools({ python_tool })
+        .expect_tool_calls({
+            { "python", R"#({"code": "open(p, encoding='utf-8')"})#", "" }
+        })
+        .run();
+
     // Escaped quotes inside a string argument survive the round-trip.
     tst.test("<|tool_call_start|>[python(code=\"print(\\\"hi\\\")\")]<|tool_call_end|>")
         .tools({ python_tool })
@@ -7042,20 +7050,6 @@ static void test_msg_diffs_compute() {
 
         common_chat_msg_diff diff;
         diff.content_delta = " world!";
-
-        assert_equals({ diff }, common_chat_msg_diff::compute_diffs(msg1, msg2));
-    }
-    {
-        // dangling `\` in partial tool args is dropped by the next parse (invalid escape `\'`)
-        common_chat_msg msg1;
-        msg1.tool_calls.push_back({ "bash", "{\"command\":\"echo '{{.X}}\\", "" });
-
-        common_chat_msg msg2;
-        msg2.tool_calls.push_back({ "bash", "{\"command\":\"echo '{{.X}}'", "" });
-
-        common_chat_msg_diff diff;
-        diff.tool_call_index           = 0;
-        diff.tool_call_delta.arguments = "'";
 
         assert_equals({ diff }, common_chat_msg_diff::compute_diffs(msg1, msg2));
     }

@@ -579,7 +579,8 @@ struct parser_executor {
         }
 
         char c = ctx.input[pos];
-        if (c == delimiter || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't') {
+        // either quote may be escaped regardless of delimiter (Python allows \' inside "...")
+        if (c == delimiter || c == '"' || c == '\'' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't') {
             ++pos;
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start, pos);
         } else if (c == 'u') {
@@ -1711,7 +1712,8 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
                 return result + "{" + std::to_string(p.min_count) + "," + std::to_string(p.max_count) + "}";
             } else if constexpr (std::is_same_v<T, common_peg_string_parser>) {
                 const std::string delim(1, p.delimiter);
-                return R"(( [^)" + delim + R"(\\] | "\\" ( [)" + delim + R"(\\/ bfnrt] | "u" [0-9a-fA-F]{4} ) )*)";
+                // escapes must match handle_escape_sequence: either quote is allowed
+                return R"(( [^)" + delim + R"(\\] | "\\" ( ["'\\/ bfnrt] | "u" [0-9a-fA-F]{4} ) )*)";
             } else if constexpr (std::is_same_v<T, common_peg_until_parser>) {
                 if (p.delimiters.empty()) {
                     return ".*";

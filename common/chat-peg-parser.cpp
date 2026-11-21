@@ -95,6 +95,11 @@ static std::string normalize_quotes_to_json(const std::string & input) {
     for (size_t i = 0; i < input.size(); ++i) {
         char c = input[i];
 
+        // lone `\` at end of partial input: escape not complete yet, do not emit it
+        if (c == '\\' && i + 1 == input.size() && (in_single_quoted || in_double_quoted)) {
+            break;
+        }
+
         // Handle escape sequences
         if (c == '\\' && i + 1 < input.size()) {
             char next = input[i + 1];
@@ -121,7 +126,13 @@ static std::string normalize_quotes_to_json(const std::string & input) {
             }
 
             if (in_double_quoted) {
-                // Inside a double-quoted string - pass through escape sequences as-is
+                // \' is valid Python inside "..." but not a JSON escape: emit plain '
+                if (next == '\'') {
+                    result += '\'';
+                    ++i;
+                    continue;
+                }
+                // Other escape sequences pass through as-is
                 result += c;
                 result += next;
                 ++i;
