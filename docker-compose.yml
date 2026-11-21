@@ -28,11 +28,12 @@ services:
             - 8080:8080
         volumes:
             - /mnt/llm/llama.cpp/models:/models
+            - /mnt/c/models:/models7:ro
             - /mnt/2508/Backup 2:/models2
             - /mnt/2508/Archive:/models3
             - /mnt/2508/Backup:/models4
             - /mnt/2508/Downloads 2:/models5
-            - /mnt/Desktop-S980:/models6:ro   # main PC's NFS share (Flash-Next n-gram table read on demand)
+            # - /mnt/Desktop-S980:/models6:ro   # main PC's NFS share (Flash-Next n-gram table read on demand)
             - ./data/logs:/logs
             - ./data/cache:/cache
         environment:
@@ -40,6 +41,9 @@ services:
             - GGML_TQ_NATIVE=1
             # per-request stats + startup config TSVs (server-requests.tsv / server-configs.tsv)
             - LLAMA_REQ_LOG_DIR=/logs
+            # raw completions (think tags, tool-call markup, token ids) -> /logs/raw/<response_id>.json
+            # 1 = completion only, 2 = also rendered prompt token ids (large)
+            - LLAMA_REQ_LOG_RAW=1
             # - TURBO_LAYER_ADAPTIVE=1/2
             # - GGML_CUDA_FORCE_MMQ=1
         # ── -ctk / -ctv quick-reference (all entries >90% quality vs f16/f16) ───
