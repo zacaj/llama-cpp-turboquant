@@ -1803,14 +1803,19 @@ json oaicompat_chat_params_parse(
 
     // what the template actually ran with, echoed back in llama_effective
     {
-        const bool thinking = inputs.enable_thinking && chat_params.supports_thinking;
+        const bool thinking = inputs.enable_thinking && !out_session.thinking_start_tag().empty();
         std::string effort = "none";
         if (thinking) {
             effort = "model default";
             auto it = inputs.chat_template_kwargs.find("reasoning_effort");
             if (it != inputs.chat_template_kwargs.end()) {
-                auto parsed = json::parse(it->second, nullptr, false);
-                effort = parsed.is_string() ? parsed.get<std::string>() : it->second;
+                effort = it->second;
+                try {
+                    const auto parsed = json::parse(it->second);
+                    if (parsed.is_string()) {
+                        effort = parsed.get<std::string>();
+                    }
+                } catch (const std::exception &) {} // not JSON - keep the raw string
             }
         }
         llama_params["llama_thinking"]         = thinking;
