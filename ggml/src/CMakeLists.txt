@@ -200,6 +200,7 @@ add_library(ggml-base
             ggml-threading.h
             ggml-quants.c
             ggml-quants.h
+            ggml-tqp-enc.cpp
             gguf.cpp)
 
 set_target_properties(ggml-base PROPERTIES
