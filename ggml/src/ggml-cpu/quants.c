@@ -537,6 +537,36 @@ void ggml_vec_dot_q6_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     *s = sumf;
 }
 
+void quantize_row_turbo4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_turbo4_0_ref(x, y, k);
+}
+
+// turbo4 has no integer dot-product companion: dot directly against the f32 operand
+void ggml_vec_dot_turbo4_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_TURBO4 == 0);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+    const block_turbo4_0 * GGML_RESTRICT x = vx;
+    const float          * GGML_RESTRICT y = vy;
+
+    static const float c[16] = {
+        -0.241529f, -0.182877f, -0.143016f, -0.111036f, -0.083292f, -0.058050f, -0.034299f, -0.011349f,
+         0.011349f,  0.034299f,  0.058050f,  0.083292f,  0.111036f,  0.143016f,  0.182877f,  0.241529f,
+    };
+
+    float sumf = 0.0f;
+    for (int ib = 0; ib < n/QK_TURBO4; ++ib) {
+        float sumb = 0.0f;
+        for (int j = 0; j < QK_TURBO4/2; ++j) {
+            const uint8_t q = x[ib].qs[j];
+            sumb += c[q & 0xF]*y[ib*QK_TURBO4 + 2*j] + c[q >> 4]*y[ib*QK_TURBO4 + 2*j + 1];
+        }
+        sumf += sumb * GGML_CPU_FP16_TO_FP32(x[ib].norm);
+    }
+    *s = sumf;
+}
+
 void ggml_vec_dot_q6_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     ggml_vec_dot_q6_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 }

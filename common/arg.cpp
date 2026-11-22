@@ -290,6 +290,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
     GGML_TYPE_Q6_0,
+    GGML_TYPE_TURBO4_0,
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {

@@ -13220,6 +13220,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_Q6_0, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_Q6_0, GGML_TYPE_F32,  {256, 4, 4, 4}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_Q6_0, GGML_TYPE_F32,  {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+
+    // turbo4 KV (block 128): rows/copies + FA at head size 128 (the generic FA loop only uses quantized KV at hsk 64/72)
+    for (bool v : {false, true}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_TURBO4_0, 256, 5, 4, 1, 1, v));
+    }
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,      GGML_TYPE_TURBO4_0, {256, 4, 4, 4}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_TURBO4_0, GGML_TYPE_F32,      {256, 4, 4, 4}));
+    for (auto [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0}, {GGML_TYPE_Q6_0, GGML_TYPE_TURBO4_0}, {GGML_TYPE_Q5_0, GGML_TYPE_TURBO4_0}, {GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0}}) {
+        for (int hs : {128, 256}) {
+            for (int nb : {1, 3, 32}) {
+                for (int kv : {113, 512}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(
+                        hs, hs, 4, {4, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, tk, tv));
+                }
+            }
+        }
+    }
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {1, 0, 2, 3})); // cpy not-contiguous

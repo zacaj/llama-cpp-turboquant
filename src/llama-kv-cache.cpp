@@ -336,6 +336,11 @@ llama_kv_cache::llama_kv_cache(
         }
         if (attn_rot_v) {
             n_rot_v = 64;
+            // turbo4 shares one norm across a 128-element block and its codebook assumes the whole
+            // block is gaussianized, so rotate V at the block size (matches the old fork's 128-WHT)
+            if (type_v == GGML_TYPE_TURBO4_0 && hparams.n_embd_head_v() % 128 == 0) {
+                n_rot_v = 128;
+            }
             // using smaller rotation matrices for V seems beneficial
             // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
             //while (hparams.n_embd_head_v() % (2*n_rot_v) == 0) {
