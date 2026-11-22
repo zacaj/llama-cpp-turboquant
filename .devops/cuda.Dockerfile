@@ -34,8 +34,13 @@ FROM ${BASE_CUDA_DEV_CONTAINER} AS build
 ARG GCC_VERSION
 # CUDA architecture to build for (defaults to all supported archs)
 ARG CUDA_DOCKER_ARCH=default
+# Git commit info passed from host (avoids needing .git in build context)
+ARG GIT_COMMIT=unknown
+ARG GIT_COUNT=0
 
-RUN apt-get update && \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && \
     apt-get install -y gcc-${GCC_VERSION} g++-${GCC_VERSION} build-essential cmake python3 python3-pip git libssl-dev libgomp1
 
 ENV CC=gcc-${GCC_VERSION} CXX=g++-${GCC_VERSION} CUDAHOSTCXX=g++-${GCC_VERSION}
@@ -46,17 +51,30 @@ COPY . .
 
 COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 
-RUN if [ "${CUDA_DOCKER_ARCH}" != "default" ]; then \
+# Persistent build dir: a cache mount is the only mount type BuildKit keeps across builds
+# (bind mounts are context snapshots -- writes go to a throwaway overlay). `id` pins it so the
+# next build reuses the same CMake cache and object files; `sharing=locked` serializes concurrent
+# builds rather than letting them corrupt each other's build tree.
+RUN --mount=type=cache,target=/app/build,id=llama-stock-build,sharing=locked \
+    if [ "${CUDA_DOCKER_ARCH}" != "default" ]; then \
     export CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=${CUDA_DOCKER_ARCH}"; \
     fi && \
-    cmake -B build -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DLLAMA_BUILD_TESTS=OFF ${CMAKE_ARGS} -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined . && \
-    cmake --build build --config Release -j$(nproc)
-
-RUN mkdir -p /app/lib && \
+    cmake -B build \
+    -DGGML_NATIVE=ON -DGGML_CUDA=ON -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF \
+    -DGGML_CUDA_FA_ALL_QUANTS=OFF -DGGML_CUDA_FA_USEFUL_QUANTS=ON \
+    -DLLAMA_USE_PREBUILT_UI=ON \
+    -DLLAMA_BUILD_TESTS=OFF ${CMAKE_ARGS} -DLLAMA_BUILD_RPC=ON -DGGML_RPC=ON \
+    -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+    -DLLAMA_BUILD_COMMIT=${GIT_COMMIT} -DLLAMA_BUILD_NUMBER=${GIT_COUNT} . && \
+    cmake --build build --config Release -j$(nproc) && \
+    mkdir -p /app/lib && \
     find build -name "*.so*" -exec cp -P {} /app/lib \;
 
-RUN mkdir -p /app/full \
+# Same id as above -- nothing under build/ exists in the image layer, only in the cache mount.
+RUN --mount=type=cache,target=/app/build,id=llama-stock-build,sharing=locked \
+    mkdir -p /app/full \
     && cp build/bin/* /app/full \
+    && find /app/full -name "*.so*" -delete \
     && cp *.py /app/full \
     && cp -r conversion /app/full \
     && cp -r gguf-py /app/full \
@@ -73,46 +91,50 @@ ARG APP_REVISION=N/A
 ARG IMAGE_URL=https://github.com/ggml-org/llama.cpp
 ARG IMAGE_SOURCE=https://github.com/ggml-org/llama.cpp
 LABEL org.opencontainers.image.created=$BUILD_DATE \
-      org.opencontainers.image.version=$APP_VERSION \
-      org.opencontainers.image.revision=$APP_REVISION \
-      org.opencontainers.image.title="llama.cpp" \
-      org.opencontainers.image.description="LLM inference in C/C++" \
-      org.opencontainers.image.url=$IMAGE_URL \
-      org.opencontainers.image.source=$IMAGE_SOURCE
+    org.opencontainers.image.version=$APP_VERSION \
+    org.opencontainers.image.revision=$APP_REVISION \
+    org.opencontainers.image.title="llama.cpp" \
+    org.opencontainers.image.description="LLM inference in C/C++" \
+    org.opencontainers.image.url=$IMAGE_URL \
+    org.opencontainers.image.source=$IMAGE_SOURCE
 
-RUN apt-get update \
-    && apt-get install -y libgomp1 curl ffmpeg \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 curl \
     && apt autoremove -y \
-    && apt clean -y \
-    && rm -rf /tmp/* /var/tmp/* \
-    && find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete \
-    && find /var/cache -type f -delete
-
-# Some hosts (e.g. GKE) only mount the driver here, and CUDA 12.8.1-12.9.1 base images don't set these paths
-ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH}
-
-COPY --from=build /app/lib/ /app
+    && rm -rf /tmp/* /var/tmp/*
 
 ### Full
 FROM base AS full
 
-COPY --from=build /app/full /app
-
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends \
     git \
     python3 \
     python3-pip \
     python3-wheel \
-    && pip install --break-system-packages --upgrade setuptools \
-    && pip install --break-system-packages -r requirements.txt \
+    ffmpeg \
     && apt autoremove -y \
-    && apt clean -y \
-    && rm -rf /tmp/* /var/tmp/* \
-    && find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete \
-    && find /var/cache -type f -delete
+    && rm -rf /tmp/* /var/tmp/*
+
+# copy pip requirements separately first so `pip install` will be cached unless they're edited, and own't re-run any time other files in /app change
+COPY requirements.txt requirements.txt
+COPY requirements/ requirements/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --break-system-packages --upgrade setuptools \
+    && pip install --break-system-packages -r requirements.txt
+
+# COPY --from=build happens last in each downstream stage (not in `base`) so that
+# recompiling from a source change doesn't bust the apt/pip cache above.
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH}
+
+COPY --from=build /app/lib/ /app
+COPY --from=build /app/full /app
 
 
 ENTRYPOINT ["/app/tools.sh"]
@@ -120,7 +142,8 @@ ENTRYPOINT ["/app/tools.sh"]
 ### Light, CLI only
 FROM base AS light
 
-COPY --from=build /app/full/llama /app/full/llama-cli /app/full/llama-completion /app/
+COPY --from=build /app/lib/ /app
+COPY --from=build /app/full/llama /app/full/llama-cli /app/full/llama-completion /app
 
 WORKDIR /app
 
@@ -130,9 +153,9 @@ ENTRYPOINT [ "/app/llama-cli" ]
 FROM base AS server
 
 ENV LLAMA_ARG_HOST=0.0.0.0
-ENV LLAMA_ARG_PORT=8080
 
-COPY --from=build /app/full/llama /app/full/llama-server /app/
+COPY --from=build /app/lib/ /app
+COPY --from=build /app/full/llama /app/full/llama-server /app
 
 WORKDIR /app
 
