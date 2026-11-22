@@ -37,6 +37,9 @@ ARG CUDA_DOCKER_ARCH=default
 # Git commit info passed from host (avoids needing .git in build context)
 ARG GIT_COMMIT=unknown
 ARG GIT_COUNT=0
+# FA vec kernel K-V combos to compile (f16-f16 is always added). Covers every pair in
+# model-configs/models.yaml plus stock's defaults; use "all" for every combination (slow build).
+ARG FA_QUANTS="q4_0-q4_0,q8_0-q8_0,bf16-bf16,f8_e4m3-f8_e4m3,f16-q8_0,q8_0-q6_0,q6_0-q6_0,q5_0-q5_0,q6_0-turbo4_0,q5_0-turbo4_0,q8_0-turbo4_0,turbo4_0-turbo4_0"
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -61,9 +64,9 @@ RUN --mount=type=cache,target=/app/build,id=llama-stock-build,sharing=locked \
     fi && \
     cmake -B build \
     -DGGML_NATIVE=ON -DGGML_CUDA=ON -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF \
-    -DGGML_CUDA_FA_ALL_QUANTS=OFF -DGGML_CUDA_FA_USEFUL_QUANTS=ON \
+    "-DGGML_CUDA_FA_QUANTS=${FA_QUANTS}" \
     -DLLAMA_USE_PREBUILT_UI=ON \
-    -DLLAMA_BUILD_TESTS=OFF ${CMAKE_ARGS} -DLLAMA_BUILD_RPC=ON -DGGML_RPC=ON \
+    -DLLAMA_BUILD_TESTS=ON ${CMAKE_ARGS} -DLLAMA_BUILD_RPC=ON -DGGML_RPC=ON \
     -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
     -DLLAMA_BUILD_COMMIT=${GIT_COMMIT} -DLLAMA_BUILD_NUMBER=${GIT_COUNT} . && \
     cmake --build build --config Release -j$(nproc) && \
