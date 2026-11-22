@@ -262,7 +262,8 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         // fork-private KV types: high ids so they never collide with types upstream adds next
         GGML_TYPE_Q6_0    = 200, // beellama-style Q6 KV cache: legacy block-32 quant (ggml_half d + 2-bit qh + 4-bit qs)
-        GGML_TYPE_COUNT   = 201,
+        GGML_TYPE_TURBO4_0 = 201, // TurboQuant 4-bit KV: 128-elem block, fp16 norm + 16 Lloyd-Max centroids (rotation done by llama attn_rot)
+        GGML_TYPE_COUNT   = 202,
     };
 
     // [TAG_GGML_PREC]
