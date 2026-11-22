@@ -260,6 +260,12 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        // 144..146 are agentionai's TQ2_T / TQK6 / TQK7 (not ported); 147..150 their Gyro-L pair trellis
+        // (ids must match agentionai/llama.cpp and Strata so their GGUFs load).
+        GGML_TYPE_TQP5    = 147, // pair trellis, K=5: 2.625 bpw, group 128
+        GGML_TYPE_TQP6    = 148, // pair trellis, K=6: 3.125 bpw
+        GGML_TYPE_TQP7    = 149, // pair trellis, K=7: 3.625 bpw
+        GGML_TYPE_TQP8    = 150, // pair trellis, K=8: 4.125 bpw (Strata's experimental files use 228, remapped in gguf.cpp)
         // fork-private KV types: high ids so they never collide with types upstream adds next
         GGML_TYPE_Q6_0    = 200, // beellama-style Q6 KV cache: legacy block-32 quant (ggml_half d + 2-bit qh + 4-bit qs)
         GGML_TYPE_TURBO4_0 = 201, // TurboQuant 4-bit KV: 128-elem block, fp16 norm + 16 Lloyd-Max centroids (rotation done by llama attn_rot)

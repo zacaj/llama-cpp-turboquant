@@ -1,5 +1,6 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "tqp.cuh"
 
 #include <cstdint>
 
@@ -551,6 +552,14 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_q6_K_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
+        case GGML_TYPE_TQP5:
+            return dequantize_row_tqp_cuda<5>;
+        case GGML_TYPE_TQP6:
+            return dequantize_row_tqp_cuda<6>;
+        case GGML_TYPE_TQP7:
+            return dequantize_row_tqp_cuda<7>;
+        case GGML_TYPE_TQP8:
+            return dequantize_row_tqp_cuda<8>;
         case GGML_TYPE_IQ2_XS:
             return dequantize_row_iq2_xs_cuda;
         case GGML_TYPE_IQ2_S:
@@ -617,6 +626,14 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_q6_K_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
+        case GGML_TYPE_TQP5:
+            return dequantize_row_tqp_cuda<5>;
+        case GGML_TYPE_TQP6:
+            return dequantize_row_tqp_cuda<6>;
+        case GGML_TYPE_TQP7:
+            return dequantize_row_tqp_cuda<7>;
+        case GGML_TYPE_TQP8:
+            return dequantize_row_tqp_cuda<8>;
         case GGML_TYPE_IQ2_XS:
             return dequantize_row_iq2_xs_cuda;
         case GGML_TYPE_IQ2_S:
@@ -680,6 +697,14 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_q6_K_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
+        case GGML_TYPE_TQP5:
+            return dequantize_row_tqp_cuda<5>;
+        case GGML_TYPE_TQP6:
+            return dequantize_row_tqp_cuda<6>;
+        case GGML_TYPE_TQP7:
+            return dequantize_row_tqp_cuda<7>;
+        case GGML_TYPE_TQP8:
+            return dequantize_row_tqp_cuda<8>;
         case GGML_TYPE_IQ2_XS:
             return dequantize_row_iq2_xs_cuda;
         case GGML_TYPE_IQ2_S:

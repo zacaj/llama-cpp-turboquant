@@ -1207,6 +1207,34 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q6_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP5> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQP;
+    static constexpr int qi = QI_TQP;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP6> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQP;
+    static constexpr int qi = QI_TQP;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP7> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQP;
+    static constexpr int qi = QI_TQP;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP8> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQP;
+    static constexpr int qi = QI_TQP;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q8_0> {
     static constexpr int qk = QK8_0;
     static constexpr int qr = QR8_0;
