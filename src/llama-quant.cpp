@@ -488,6 +488,9 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_TQ1_0:
+            case GGML_TYPE_TQP5:
+            case GGML_TYPE_TQP6:
+            case GGML_TYPE_TQP7:
             case GGML_TYPE_TQ2_0:   return_type = GGML_TYPE_Q4_0;   break;
             case GGML_TYPE_Q4_K:    return_type = GGML_TYPE_Q5_0;   break;
             case GGML_TYPE_Q5_K:    return_type = GGML_TYPE_Q5_1;   break;
@@ -1044,6 +1047,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     ggml_type default_type = llama_ftype_get_default_type(ftype);
     if (default_type == GGML_TYPE_COUNT) {
         throw std::runtime_error(format("invalid output file type %d\n", ftype));
+    }
+
+    // TQP trellis types encode on the GPU when the CUDA backend is available (GGML_TQP_GPU=0 disables)
+    if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA")) {
+        if (auto fn = (ggml_tqp_gpu_encode_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_tqp_encode")) {
+            ggml_tqp_set_gpu_encoder(fn);
+        }
     }
 
     // mmap consistently increases speed on Linux, and also increases speed on Windows with
