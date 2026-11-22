@@ -2382,6 +2382,68 @@ size_t quantize_q5_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
+// ---------- TURBO4_0 ----------
+// Ported from TheTom's turboquant fork without its internal WHT: the KV cache's attn_rot
+// Hadamard rotation (src/llama-kv-cache.cpp) already gaussianizes K/V before set_rows, and
+// FA output is un-rotated by the graph, so storage and dequant stay in the rotated domain.
+static const float turbo4_centroids[16] = {
+    -0.241529f, -0.182877f, -0.143016f, -0.111036f, -0.083292f, -0.058050f, -0.034299f, -0.011349f,
+     0.011349f,  0.034299f,  0.058050f,  0.083292f,  0.111036f,  0.143016f,  0.182877f,  0.241529f,
+};
+
+static inline int turbo4_nearest(float v) {
+    // midpoints between consecutive centroids (optimal for N(0, 1/sqrt(128)))
+    static const float mid[15] = {
+        -0.212203f, -0.162947f, -0.127026f, -0.097164f, -0.070671f, -0.046174f, -0.022824f, 0.0f,
+         0.022824f,  0.046174f,  0.070671f,  0.097164f,  0.127026f,  0.162947f,  0.212203f,
+    };
+    int i = 0;
+    while (i < 15 && v >= mid[i]) i++;
+    return i;
+}
+
+void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TURBO4 == 0);
+    const int64_t nb = k / QK_TURBO4;
+
+    for (int64_t b = 0; b < nb; b++) {
+        const float * src = x + b*QK_TURBO4;
+
+        float norm_sq = 0.0f;
+        for (int i = 0; i < QK_TURBO4; i++) norm_sq += src[i]*src[i];
+        const float norm = sqrtf(norm_sq);
+        const float inv  = norm > 1e-10f ? 1.0f/norm : 0.0f;
+
+        float recon_sq = 0.0f;
+        memset(y[b].qs, 0, QK_TURBO4/2);
+        for (int i = 0; i < QK_TURBO4; i++) {
+            const int idx = turbo4_nearest(src[i]*inv);
+            recon_sq += turbo4_centroids[idx]*turbo4_centroids[idx];
+            y[b].qs[i/2] |= (uint8_t)(idx << ((i % 2)*4));
+        }
+        const float recon = sqrtf(recon_sq);
+        y[b].norm = GGML_FP32_TO_FP16(recon > 1e-10f ? norm/recon : norm);
+    }
+}
+
+void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TURBO4 == 0);
+    const int64_t nb = k / QK_TURBO4;
+
+    for (int64_t b = 0; b < nb; b++) {
+        const float norm = GGML_FP16_TO_FP32(x[b].norm);
+        for (int i = 0; i < QK_TURBO4; i++) {
+            y[b*QK_TURBO4 + i] = turbo4_centroids[(x[b].qs[i/2] >> ((i % 2)*4)) & 0xF] * norm;
+        }
+    }
+}
+
+size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_turbo4_0_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_TURBO4_0, n_per_row);
+}
+
 size_t quantize_q6_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     (void)quant_weights; // not used
     const size_t row_size = ggml_row_size(GGML_TYPE_Q6_0, n_per_row);
@@ -5738,6 +5800,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q6_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q6_0, data, nb);
+            } break;
+        case GGML_TYPE_TURBO4_0:
+            {
+                const block_turbo4_0 * q = (const block_turbo4_0 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].norm, i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_Q8_0:
             {

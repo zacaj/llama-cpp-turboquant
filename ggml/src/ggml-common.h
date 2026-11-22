@@ -259,6 +259,13 @@ typedef struct {
 } block_q6_0;
 static_assert(sizeof(block_q6_0) == sizeof(ggml_half) + QK6_0 / 2 + QK6_0 / 4, "wrong q6_0 block size/padding");
 
+#define QK_TURBO4 128
+typedef struct {
+    ggml_half norm;               // corrected L2 norm of the block (norm / ||centroids||)
+    uint8_t   qs[QK_TURBO4 / 2];  // 4-bit centroid indices, low nibble = even element
+} block_turbo4_0;
+static_assert(sizeof(block_turbo4_0) == sizeof(ggml_half) + QK_TURBO4 / 2, "wrong turbo4_0 block size/padding");
+
 #define QK8_0 32
 typedef struct {
     ggml_half d;       // delta
