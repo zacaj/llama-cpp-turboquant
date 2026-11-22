@@ -726,6 +726,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         {
             ok = ok && gr.read(info.t.type);
 
+            // Strata's experimental TQP8 encodes use type id 228; this fork registers TQP8 as 150
+            if (ok && (int) info.t.type == 228) {
+                info.t.type = GGML_TYPE_TQP8;
+            }
+
             // check that tensor type is within defined range
             if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",

@@ -2382,6 +2382,59 @@ size_t quantize_q5_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
+// ====================== TQP5/6/7 (Agention pair trellis, decode only) ======================
+// Reference decoder; must match Strata's src/kernels/cpu/tq_states.hpp (tq_state_tqp) bit for bit.
+
+static inline uint32_t tqp_state(const uint8_t * qs, int nbytes, int K, int t) {
+    const uint32_t off = (uint32_t) (63 - t) * (uint32_t) K;
+    const uint32_t i0  = off >> 3;
+    const uint32_t i1  = (i0 + 1) % (uint32_t) nbytes;
+    const uint32_t i2  = (i0 + 2) % (uint32_t) nbytes;
+    const uint32_t w   = (uint32_t) qs[i0] | ((uint32_t) qs[i1] << 8) | ((uint32_t) qs[i2] << 16);
+    return (w >> (off & 7)) & TQ_STATE_MASK;
+}
+
+static void dequantize_row_tqp_impl(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K) {
+    assert(k % QK_TQP == 0);
+    const int64_t nb     = k / QK_TQP;
+    const int     nbytes = 8*K;
+    const size_t  bsz    = sizeof(ggml_half) + nbytes;
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t * b  = x + i*bsz;
+        ggml_half dh;
+        memcpy(&dh, b, sizeof(dh));
+        const float d = GGML_FP16_TO_FP32(dh);
+        const uint8_t * qs = b + sizeof(ggml_half);
+        for (int t = 0; t < 64; ++t) {
+            const uint32_t p = (tqp_state(qs, nbytes, K, t) * 0x9e3779b1u) >> 21;
+            y[2*t + 0] = d * GGML_FP16_TO_FP32(tq_lut_f16[2*p + 0]);
+            y[2*t + 1] = d * GGML_FP16_TO_FP32(tq_lut_f16[2*p + 1]);
+        }
+        y += QK_TQP;
+    }
+}
+
+// the codebook as floats for the encoder (ggml-tqp-enc.cpp)
+void ggml_tqp_codebook(float * out);
+void ggml_tqp_codebook(float * out) {
+    for (int i = 0; i < 4096; ++i) {
+        out[i] = GGML_FP16_TO_FP32(tq_lut_f16[i]);
+    }
+}
+
+void dequantize_row_tqp5(const block_tqp5 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl((const uint8_t *) x, y, k, 5);
+}
+void dequantize_row_tqp6(const block_tqp6 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl((const uint8_t *) x, y, k, 6);
+}
+void dequantize_row_tqp7(const block_tqp7 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl((const uint8_t *) x, y, k, 7);
+}
+void dequantize_row_tqp8(const block_tqp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl((const uint8_t *) x, y, k, 8);
+}
+
 // ---------- TURBO4_0 ----------
 // Ported from TheTom's turboquant fork without its internal WHT: the KV cache's attn_rot
 // Hadamard rotation (src/llama-kv-cache.cpp) already gaussianizes K/V before set_rows, and
@@ -5800,6 +5853,22 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q6_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q6_0, data, nb);
+            } break;
+        case GGML_TYPE_TQP5:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp5, data, nb);
+            } break;
+        case GGML_TYPE_TQP6:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp6, data, nb);
+            } break;
+        case GGML_TYPE_TQP7:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp7, data, nb);
+            } break;
+        case GGML_TYPE_TQP8:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp8, data, nb);
             } break;
         case GGML_TYPE_TURBO4_0:
             {

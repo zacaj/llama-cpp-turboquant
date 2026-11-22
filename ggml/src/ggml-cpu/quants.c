@@ -1460,3 +1460,132 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+// ====================== TQP5/6/7/8 pair trellis x Q8_0 ======================
+// Each 32-weight group of a TQP block (16 trellis steps) lines up with one Q8_0 activation block.
+// Codebook points are held as int16 pairs scaled by 2^13 (max |w| < 4, so they fit; every point with
+// |w| >= 1/8 is exact), one int32 per point, so a step's two weights are a single table load.
+// AVX2: 8 steps at once -- gather the 32-bit stream words, shift out each 15-bit state, hash,
+// gather the weight pairs, VPMADDWD against sign-extended int8 activations.
+
+#define TQP_I16_SCALE 8192.0f
+
+static int32_t tqp_pt_i16[2048];
+static volatile int tqp_pt_ready = 0;
+
+static void tqp_pt_init(void) {
+    if (tqp_pt_ready) {
+        return;
+    }
+    // benign race: every thread writes identical values
+    for (int p = 0; p < 2048; ++p) {
+        const float w0 = GGML_FP16_TO_FP32(tq_lut_f16[2*p + 0]) * TQP_I16_SCALE;
+        const float w1 = GGML_FP16_TO_FP32(tq_lut_f16[2*p + 1]) * TQP_I16_SCALE;
+        const int16_t a = (int16_t) lrintf(w0);
+        const int16_t b = (int16_t) lrintf(w1);
+        tqp_pt_i16[p] = (int32_t) ((uint32_t) (uint16_t) a | ((uint32_t) (uint16_t) b << 16));
+    }
+    tqp_pt_ready = 1;
+}
+
+static inline __attribute__((always_inline)) void ggml_vec_dot_tqp_q8_0_impl(const int K, const int n, float * GGML_RESTRICT s,
+                                              const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
+    assert(n % QK_TQP == 0);
+    tqp_pt_init();
+
+    const int      nb     = n / QK_TQP;
+    const int      nbytes = 8*K;
+    const size_t   bsz    = sizeof(ggml_half) + nbytes;
+    const uint8_t    * x  = (const uint8_t *) vx;
+    const block_q8_0 * y  = (const block_q8_0 *) vy;
+
+    // the stream is circular: append its first 4 bytes so every 32-bit read at byte (63-t)*K/8 is in bounds
+    uint8_t buf[64 + 16];
+
+#if defined(__AVX2__)
+    // No gathers: on Zen 1/Zen+ VPGATHERDD is microcoded and was the whole cost. States come from scalar
+    // 64-bit stream reads (offsets are constants once K is a literal and the loop is unrolled), the hash is
+    // a scalar IMUL, and the weight pairs are scalar loads from the 8 KB L1-resident table.
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * b = x + i*bsz;
+        ggml_half dh;
+        memcpy(&dh, b, sizeof(dh));
+        const float d = GGML_FP16_TO_FP32(dh);
+        memcpy(buf, b + sizeof(ggml_half), nbytes);
+        memcpy(buf + nbytes, b + sizeof(ggml_half), 8);
+
+#pragma GCC unroll 4
+        for (int g = 0; g < 4; ++g) {
+            const block_q8_0 * yb = y + 4*i + g;
+            int32_t w[16];
+#pragma GCC unroll 16
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t off = (uint32_t) (63 - (16*g + j)) * (uint32_t) K;
+                uint64_t v;
+                memcpy(&v, buf + (off >> 3), 8);
+                const uint32_t st = (uint32_t) (v >> (off & 7)) & TQ_STATE_MASK;
+                w[j] = tqp_pt_i16[(st * 0x9e3779b1u) >> 21];
+            }
+            __m128i a0 = _mm_cvtsi32_si128(w[0]);
+            a0 = _mm_insert_epi32(a0, w[1], 1); a0 = _mm_insert_epi32(a0, w[2], 2); a0 = _mm_insert_epi32(a0, w[3], 3);
+            __m128i a1 = _mm_cvtsi32_si128(w[4]);
+            a1 = _mm_insert_epi32(a1, w[5], 1); a1 = _mm_insert_epi32(a1, w[6], 2); a1 = _mm_insert_epi32(a1, w[7], 3);
+            __m128i a2 = _mm_cvtsi32_si128(w[8]);
+            a2 = _mm_insert_epi32(a2, w[9], 1); a2 = _mm_insert_epi32(a2, w[10], 2); a2 = _mm_insert_epi32(a2, w[11], 3);
+            __m128i a3 = _mm_cvtsi32_si128(w[12]);
+            a3 = _mm_insert_epi32(a3, w[13], 1); a3 = _mm_insert_epi32(a3, w[14], 2); a3 = _mm_insert_epi32(a3, w[15], 3);
+            const __m256i w0 = _mm256_set_m128i(a1, a0);
+            const __m256i w1 = _mm256_set_m128i(a3, a2);
+
+            const __m256i q  = _mm256_loadu_si256((const __m256i *) yb->qs);
+            const __m256i q0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q));
+            const __m256i q1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q, 1));
+            const __m256i dot = _mm256_add_epi32(_mm256_madd_epi16(w0, q0), _mm256_madd_epi16(w1, q1));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), acc);
+        }
+    }
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    *s = _mm_cvtss_f32(r) * (1.0f / TQP_I16_SCALE);
+#else
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * b = x + i*bsz;
+        ggml_half dh;
+        memcpy(&dh, b, sizeof(dh));
+        const float d = GGML_FP16_TO_FP32(dh);
+        memcpy(buf, b + sizeof(ggml_half), nbytes);
+        memcpy(buf + nbytes, b + sizeof(ggml_half), 4);
+        for (int g = 0; g < 4; ++g) {
+            const block_q8_0 * yb = y + 4*i + g;
+            int32_t sumi = 0;
+            for (int j = 0; j < 16; ++j) {
+                const int t = 16*g + j;
+                const uint32_t off = (uint32_t) (63 - t) * (uint32_t) K;
+                uint32_t v;
+                memcpy(&v, buf + (off >> 3), 4);
+                const uint32_t st = (v >> (off & 7)) & TQ_STATE_MASK;
+                const int32_t  pw = tqp_pt_i16[(st * 0x9e3779b1u) >> 21];
+                sumi += (int16_t) (pw & 0xffff) * yb->qs[2*j] + (int16_t) ((uint32_t) pw >> 16) * yb->qs[2*j + 1];
+            }
+            sumf += (float) sumi * d * GGML_CPU_FP16_TO_FP32(yb->d);
+        }
+    }
+    *s = sumf * (1.0f / TQP_I16_SCALE);
+#endif
+}
+
+#define GGML_VEC_DOT_TQP_Q8_0(KK) \
+void ggml_vec_dot_tqp##KK##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) { \
+    assert(nrc == 1); \
+    UNUSED(bs); UNUSED(bx); UNUSED(by); UNUSED(nrc); \
+    ggml_vec_dot_tqp_q8_0_impl(KK, n, s, vx, vy); \
+}
+GGML_VEC_DOT_TQP_Q8_0(5)
+GGML_VEC_DOT_TQP_Q8_0(6)
+GGML_VEC_DOT_TQP_Q8_0(7)
+GGML_VEC_DOT_TQP_Q8_0(8)
+#undef GGML_VEC_DOT_TQP_Q8_0
