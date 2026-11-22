@@ -364,6 +364,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("ssm_conv1d") == std::string::npos;
     quantize &= name.find("shortconv.conv.weight") == std::string::npos;
 
+    // do not quantize Gated Delta Net gating projections (Qwen3.5/3.6 ssm_alpha/ssm_beta = HF in_proj_a/in_proj_b):
+    // they set the decay of the recurrence, so their error compounds every step; they are tiny (~6 MB on 35B-A3B)
+    quantize &= name.find("ssm_alpha.weight") == std::string::npos;
+    quantize &= name.find("ssm_beta.weight")  == std::string::npos;
+
     // do not quantize LFM3-VL's depthwise conv kernels, CONV_2D_DW takes F32 kernels
     quantize &= name.find("conv2d_spatial.weight") == std::string::npos;
 
