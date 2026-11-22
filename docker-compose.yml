@@ -1,6 +1,11 @@
 name: llama-stock
+# data/ (logs, slot cache, prompt-logger proxy) is shared with the turbo checkout, which owns it,
+# so both backends write one log history. Only one backend runs at a time (same host ports);
+# mcfg stops the other one when switching.
 services:
     llama-cpp:
+        # the tag `docker build ... -t llama-stock:dev` produces; without it compose would build its own copy
+        image: llama-stock:dev
         tty: true
         stdin_open: true
         build:
@@ -34,8 +39,8 @@ services:
             - /mnt/2508/Backup:/models4
             - /mnt/2508/Downloads 2:/models5
             # - /mnt/Desktop-S980:/models6:ro   # main PC's NFS share (Flash-Next n-gram table read on demand)
-            - ./data/logs:/logs
-            - ./data/cache:/cache
+            - /mnt/llm/llama-cpp-turboquant/data/logs:/logs
+            - /mnt/llm/llama-cpp-turboquant/data/cache:/cache
         environment:
             - TURBO_AUTO_ASYMMETRIC=0
             - GGML_TQ_NATIVE=1
@@ -2016,8 +2021,8 @@ services:
     prompt-logger:
         image: python:3-slim
         volumes:
-            - ./data/prompt-logger:/app:ro
-            - ./data/logs:/logs
+            - /mnt/llm/llama-cpp-turboquant/data/prompt-logger:/app:ro
+            - /mnt/llm/llama-cpp-turboquant/data/logs:/logs
         working_dir: /app
         command: python proxy.py
         ports:
@@ -2036,7 +2041,7 @@ services:
     prompt-router:
         image: python:3-slim
         volumes:
-            - ./data/prompt-logger:/app:ro
+            - /mnt/llm/llama-cpp-turboquant/data/prompt-logger:/app:ro
         working_dir: /app
         command: python proxy.py
         ports:
