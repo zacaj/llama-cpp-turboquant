@@ -433,6 +433,9 @@ struct server_slot {
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
+    // draft counters at the last print_timings_tg(), for the windowed acceptance rate
+    uint64_t n_draft_tokens_last   = 0;
+    uint64_t n_draft_accepted_last = 0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -749,7 +752,20 @@ struct server_slot {
         t_print_last = t_now;
         n_gen_last = stats.n_gen;
 
-        SLT_INF(*this, "n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s\n", (int) stats.n_gen, n_gen_second, n_gen_second_win);
+        if (stats.n_draft_tokens > 0) {
+            // windowed since the last print, so a recent acceptance drop isn't hidden by the cumulative average
+            const uint64_t n_dt  = stats.n_draft_tokens   - n_draft_tokens_last;
+            const uint64_t n_da  = stats.n_draft_accepted - n_draft_accepted_last;
+            n_draft_tokens_last   = stats.n_draft_tokens;
+            n_draft_accepted_last = stats.n_draft_accepted;
+
+            SLT_INF(*this, "n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s, draft accept = %0.3f (%d/%d), accept_3s = %0.3f (%d/%d)\n",
+                    (int) stats.n_gen, n_gen_second, n_gen_second_win,
+                    (double) stats.n_draft_accepted / stats.n_draft_tokens, (int) stats.n_draft_accepted, (int) stats.n_draft_tokens,
+                    n_dt > 0 ? (double) n_da / n_dt : 0.0, (int) n_da, (int) n_dt);
+        } else {
+            SLT_INF(*this, "n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s\n", (int) stats.n_gen, n_gen_second, n_gen_second_win);
+        }
     }
 
     void print_timings_pp() const {
@@ -4865,6 +4881,8 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                slot.n_draft_tokens_last   = 0;
+                slot.n_draft_accepted_last = 0;
             }
 
             slot.stats.update_gen_last();
