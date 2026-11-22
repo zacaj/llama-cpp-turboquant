@@ -6,6 +6,10 @@
 #
 # Any arguments given here are appended last, so they can override anything above,
 # e.g. `./scripts/fit-print.sh --verbosity 4` to bring the detailed tables back.
+#
+# TODO: adapt to mcfg. Model flags now come from /mnt/llm/model-configs rules (mcfg), not from
+# docker-compose.yml command blocks, so the compose lookup below is stale. It should pull the
+# resolved llama-server flags for a model from mcfg instead.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
