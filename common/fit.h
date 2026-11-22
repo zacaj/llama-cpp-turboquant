@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common.h"
 #include "ggml.h"
 #include "llama.h"
 
@@ -38,11 +39,8 @@ common_params_fit_status common_fit_params(
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
-// print estimated memory to stdout
-void common_fit_print(
-     const std::vector<std::string> & paths_model,
-                 llama_model_params * mparams,
-               llama_context_params * cparams);
+// print estimated memory to stdout for the target model plus, if configured, the draft/MTP model or context
+void common_fit_print(struct common_params & params);
 
 void common_memory_breakdown_print(const llama_context * ctx);
 
