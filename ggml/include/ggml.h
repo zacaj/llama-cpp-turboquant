@@ -2849,6 +2849,13 @@ extern "C" {
                    int64_t   n_per_row,
                const float * imatrix);
 
+    // optional GPU encoder for the TQP trellis types, used by ggml_quantize_chunk when set
+    // (the CUDA backend exposes one as proc address "ggml_cuda_tqp_encode"); returns 0 on success
+    typedef int (*ggml_tqp_gpu_encode_t)(int K, const float * w, const float * h, int64_t nblocks, void * dst,
+                                         int iters, int ncand, int scale_tries, double cb_rms);
+    GGML_API void ggml_tqp_set_gpu_encoder(ggml_tqp_gpu_encode_t fn);
+    GGML_API bool ggml_tqp_has_gpu_encoder(void);
+
 #ifdef __cplusplus
     // restrict not standard in C++
 #    if defined(__GNUC__)
