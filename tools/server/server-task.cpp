@@ -832,7 +832,7 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         }},
         {"llama_effective", llama_effective_json()},
         {"id_slot", id_slot},
-        {"timings", timings.to_json()}
+        {"timings", stats.to_json()}
     };
 
     return res;
@@ -1015,7 +1015,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
             }},
             {"llama_effective", llama_effective_json()},
             {"id_slot", id_slot},
-            {"timings", timings.to_json()}
+            {"timings", stats.to_json()}
         }}
     });
 
