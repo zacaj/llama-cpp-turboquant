@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-reqlog.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -2443,7 +2444,7 @@ private:
                 raw["prompt_tokens"] = slot.task->tokens.get_text_tokens();
             }
             server_reqlog::get().log_raw(slot.task->params.oaicompat_cmpl_id,
-                                         raw.dump(-1, ' ', false, json::error_handler_t::replace));
+                                         raw.dump_safe(-1));
         }
 
         // in stream mode, content and tokens are already in last partial chunk
