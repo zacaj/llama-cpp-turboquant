@@ -984,6 +984,71 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// --spec-draft-ctx-size: when the draft context is smaller than the target, keep the draft KV as a
+// sliding window by evicting each seq's oldest cells before a decode would overflow it.
+// n_in[s] is how many cells seq s is about to add; headroom covers the cells a draft step adds
+// (and removes again) on top of the committed ones. Ported from the zac fork (27c6ca283, fc361bcdc).
+static void common_speculative_evict_draft_kv(llama_context * ctx_tgt, llama_context * ctx_dft,
+        const std::vector<int32_t> & n_in, llama_pos headroom) {
+    const uint32_t n_ctx_dft = llama_n_ctx(ctx_dft);
+    if (n_ctx_dft >= llama_n_ctx(ctx_tgt)) {
+        return;
+    }
+
+    llama_memory_t mem = llama_get_memory(ctx_dft);
+    const llama_seq_id n_seq = (llama_seq_id) n_in.size();
+
+    auto seq_used = [&](llama_seq_id s) -> llama_pos {
+        const llama_pos p0 = llama_memory_seq_pos_min(mem, s);
+        const llama_pos p1 = llama_memory_seq_pos_max(mem, s);
+        return (p0 < 0 || p1 < 0) ? 0 : p1 - p0 + 1;
+    };
+    auto evict_front = [&](llama_seq_id s, llama_pos n) {
+        const llama_pos p_min = llama_memory_seq_pos_min(mem, s);
+        llama_memory_seq_rm(mem, s, p_min, p_min + n);
+    };
+
+    int32_t n_tokens = 0;
+    for (int32_t n : n_in) {
+        n_tokens += n;
+    }
+
+    const uint32_t n_ctx_per_seq = llama_n_ctx_seq(ctx_dft);
+    const bool     unified       = n_ctx_per_seq >= n_ctx_dft;
+
+    // each seq keeps to an equal share of the pool, so one slot cannot starve another
+    const llama_pos share = (llama_pos) (unified ? n_ctx_dft / std::max<llama_seq_id>(1, n_seq) : n_ctx_per_seq);
+    const llama_pos cap   = std::max<llama_pos>(share - headroom, share / 2);
+    for (llama_seq_id s = 0; s < n_seq; ++s) {
+        const llama_pos used = seq_used(s);
+        if (n_in[s] > 0 && used > 0 && used + n_in[s] > cap) {
+            evict_front(s, std::min(used, std::max(used + n_in[s] - cap, cap / 2)));
+        }
+    }
+
+    // safety net for the whole pool: evict idle seqs first, then active ones
+    if (unified && n_seq > 1) {
+        llama_pos total = (llama_pos) n_seq * headroom;
+        for (llama_seq_id s = 0; s < n_seq; ++s) {
+            total += seq_used(s);
+        }
+        for (int pass = 0; pass < 2 && total + n_tokens >= (llama_pos) n_ctx_dft; ++pass) {
+            for (llama_seq_id s = 0; s < n_seq && total + n_tokens >= (llama_pos) n_ctx_dft; ++s) {
+                if ((pass == 0) != (n_in[s] == 0)) {
+                    continue; // pass 0: idle seqs, pass 1: active seqs
+                }
+                const llama_pos used = seq_used(s);
+                if (used <= 0) {
+                    continue;
+                }
+                const llama_pos n_evict = std::min(used, std::max(total + n_tokens - (llama_pos) n_ctx_dft + 1, used / 2));
+                evict_front(s, n_evict);
+                total -= n_evict;
+            }
+        }
+    }
+}
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1260,6 +1325,12 @@ public:
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                {
+                    std::vector<int32_t> n_in(n_seq, 0);
+                    n_in[seq_id] = n_chunk;
+                    common_speculative_evict_draft_kv(ctx_tgt, ctx_dft, n_in, (llama_pos) std::max<int32_t>(params.n_max, block_size) + 1);
+                }
 
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
@@ -1639,7 +1710,8 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
             if (!dp.drafting || dp.pos0 < 1) {
                 continue;
             }
-            if ((uint64_t) dp.pos0 + block_size > llama_n_ctx_seq(ctx)) {
+            // against the target: a windowed draft KV (--spec-draft-ctx-size) holds positions past its own size
+            if ((uint64_t) dp.pos0 + block_size > llama_n_ctx_seq(params.ctx_tgt)) {
                 continue;
             }
             const size_t slot = (size_t) seq_id*context_rows + (dp.pos0 - 1) % context_rows;
@@ -2257,6 +2329,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
+            {
+                std::vector<int32_t> n_in(n_seq, 0);
+                for (int k = 0; k < n_tokens; ++k) {
+                    const llama_seq_id s = batch_in.tokens[k].seq_id;
+                    if (s >= 0 && s < (llama_seq_id) n_seq) {
+                        n_in[s]++;
+                    }
+                }
+                common_speculative_evict_draft_kv(ctx_tgt, ctx_dft, n_in, (llama_pos) this->params.n_max + 1);
+            }
+
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -3324,6 +3407,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_ubatch = params_spec.n_ubatch;
     }
 
+    // --spec-draft-ctx-size is per slot; 0 keeps the target's context (applied at context creation)
+    if (params_spec.n_ctx > 0) {
+        result.n_ctx = params_spec.n_ctx * std::max(1, params.n_parallel);
+    }
+
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
 
@@ -3376,8 +3464,11 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
 
-    // the draft context holds as many tokens per sequence as the target context
-    cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    // the draft context holds as many tokens per sequence as the target context, unless
+    // --spec-draft-ctx-size caps it; the drafters then window the draft KV (evict_draft_kv)
+    if (params.n_ctx <= 0 || (uint32_t) params.n_ctx >= llama_n_ctx(ctx_tgt)) {
+        cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?

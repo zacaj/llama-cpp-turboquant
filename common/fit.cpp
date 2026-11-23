@@ -303,7 +303,9 @@ static void common_params_fit_impl(
             uint32_t nct_extra = 0;
             uint32_t nex_extra = 0;
 
-            extra->cparams->n_ctx = cparams->n_ctx;
+            extra->cparams->n_ctx = extra->n_ctx_fixed > 0 && cparams->n_ctx > 0
+                ? std::min(extra->n_ctx_fixed, cparams->n_ctx)
+                : cparams->n_ctx;
 
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);

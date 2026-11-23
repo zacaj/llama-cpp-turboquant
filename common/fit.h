@@ -21,6 +21,7 @@ struct common_fit_extra_model {
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    uint32_t n_ctx_fixed = 0; // > 0: the extra context has this size instead of following the main context
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
