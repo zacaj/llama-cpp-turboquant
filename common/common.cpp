@@ -1263,6 +1263,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.n_ctx_fixed  =*/ (uint32_t) std::max(0, params.speculative.draft.n_ctx * std::max(1, params.n_parallel)),
     };
 
     common_fit_params(params.model.get_paths(), &mparams, &cparams,
