@@ -4209,6 +4209,84 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+// MUL_MAT -> [VIEW/RESHAPE] -> UNARY(SILU|GELU) -> MUL with a tensor computed before the MUL_MAT: the matvec applies
+// the activation and the multiply in its epilogue (fusion.gate_out with gate_out_is_up), e.g. the gated delta net
+// output gate norm(o) * silu(z). Returns the number of fused nodes (0: no match).
+static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int node_idx,
+                                                 const ggml_tensor ** multiplier, ggml_glu_op * glu_op) {
+    const ggml_tensor * mm = cgraph->nodes[node_idx];
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
+        return 0;
+    }
+
+    for (const bool has_view : { false, true }) {
+        const int n_ops = has_view ? 4 : 3;
+        if (node_idx + n_ops > cgraph->n_nodes) {
+            continue;
+        }
+        const ggml_tensor * view  = has_view ? cgraph->nodes[node_idx + 1] : mm;
+        const ggml_tensor * unary = cgraph->nodes[node_idx + n_ops - 2];
+        const ggml_tensor * mul   = cgraph->nodes[node_idx + n_ops - 1];
+
+        ggml_op ops[4] = { GGML_OP_MUL_MAT };
+        if (has_view) {
+            if (view->op != GGML_OP_VIEW && view->op != GGML_OP_RESHAPE) {
+                continue;
+            }
+            // a contiguous reinterpretation of the whole MUL_MAT output, so element order is unchanged
+            if (view->src[0] != mm || view->view_src != mm || view->view_offs != 0 || !ggml_is_contiguous(view) ||
+                    ggml_nelements(view) != ggml_nelements(mm)) {
+                continue;
+            }
+            ops[1] = view->op;
+        }
+        ops[n_ops - 2] = GGML_OP_UNARY;
+        ops[n_ops - 1] = GGML_OP_MUL;
+
+        if (unary->op != GGML_OP_UNARY || unary->src[0] != view || mul->op != GGML_OP_MUL) {
+            continue;
+        }
+        switch (ggml_get_unary_op(unary)) {
+            case GGML_UNARY_OP_SILU: *glu_op = GGML_GLU_OP_SWIGLU; break;
+            case GGML_UNARY_OP_GELU: *glu_op = GGML_GLU_OP_GEGLU;  break;
+            default: continue;
+        }
+
+        const ggml_tensor * other = mul->src[0] == unary ? mul->src[1] : mul->src[1] == unary ? mul->src[0] : nullptr;
+        if (other == nullptr || other == unary) {
+            continue;
+        }
+        // no broadcast: the multiplier and the result are laid out like the MUL_MAT output
+        if (other->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(other) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(other, mul) ||
+                ggml_nelements(mul) != ggml_nelements(mm)) {
+            continue;
+        }
+
+        const int out_nodes[] = { node_idx + n_ops - 1 };
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, out_nodes, 1)) {
+            continue;
+        }
+        // the allocator often runs the MUL in place on the multiplier; that exact alias is fine, since each thread reads
+        // its rows' multipliers before it writes those rows. Any other overlap with an input is not.
+        const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const char * a0 = (const char *) a->data;
+            const char * b0 = (const char *) b->data;
+            return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+        };
+        if (overlaps(mul, mm->src[0]) || overlaps(mul, mm->src[1]) ||
+                (overlaps(mul, other) && (mul->data != other->data || ggml_nbytes(mul) != ggml_nbytes(other)))) {
+            continue;
+        }
+        if (!ggml_cuda_should_fuse_mul_mat_vec_q(mm)) {
+            return 0;
+        }
+        *multiplier = other;
+        return n_ops;
+    }
+    return 0;
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -5132,6 +5210,30 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    {
+        const ggml_tensor * multiplier = nullptr;
+        ggml_glu_op         act_glu    = GGML_GLU_OP_SWIGLU;
+        const int n_act = ggml_cuda_match_mul_mat_vec_q_act_mul(cgraph, i, &multiplier, &act_glu);
+        if (n_act) {
+            const ggml_tensor * mm  = cgraph->nodes[i];
+            ggml_tensor *       mul = cgraph->nodes[i + n_act - 1];
+
+            // the result and the multiplier are contiguous with the MUL_MAT's element count: view both like its output
+            ggml_tensor dst_flat   = *mm;
+            dst_flat.data          = mul->data;
+            ggml_tensor other_flat = *mm;
+            other_flat.data        = multiplier->data;
+
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.gate_out       = &other_flat;
+            fusion_data.gate_out_is_up = true;
+            fusion_data.glu_op         = act_glu;
+
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm->src[0], mm->src[1], nullptr, &dst_flat, &fusion_data);
+            return n_act - 1;
+        }
     }
 
     fused_mul_mat_vec = false;

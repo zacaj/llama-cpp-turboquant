@@ -760,6 +760,7 @@ static __global__ void mul_mat_vec_q(
     bool use_scale = false;
     bool use_gate_scale = false;
     bool use_gate_out = false;
+    bool gate_out_is_up = false;
     [[maybe_unused]] const void * vgate = nullptr;
     const float * x_bias = nullptr;
     const float * gate_bias = nullptr;
@@ -774,6 +775,7 @@ static __global__ void mul_mat_vec_q(
         use_bias      = fusion.x_bias    != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr && use_gate;
         use_gate_out  = fusion.gate_out  != nullptr && !use_gate;
+        gate_out_is_up = fusion.gate_out_is_up;
         vgate         = shared_expert ? fusion.shared_gate : fusion.gate;
         x_bias        = (const float *) fusion.x_bias;
         gate_bias     = (const float *) fusion.gate_bias;
@@ -943,6 +945,9 @@ static __global__ void mul_mat_vec_q(
                                 gate_value *= gate_scales;
                             }
                             gate_value += gate_biases[j];
+                        } else if (gate_out_is_up) {
+                            gate_value = result;
+                            result     = gate_outs[j];
                         } else {
                             gate_value = gate_outs[j];
                         }
@@ -972,7 +977,7 @@ static __global__ void mul_mat_vec_q(
 
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate,
-                         use_gate_out, gate_out, gate_outs);
+                         use_gate_out, gate_out_is_up, gate_out, gate_outs);
     }
     if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
@@ -1656,6 +1661,7 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate_out->type == GGML_TYPE_F32);
             GGML_ASSERT(ggml_are_same_shape(fusion->gate_out, dst) && ggml_are_same_stride(fusion->gate_out, dst));
             fusion_local.gate_out = fusion->gate_out->data;
+            fusion_local.gate_out_is_up = fusion->gate_out_is_up;
         }
         if (fusion->gate_bias) {
             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);

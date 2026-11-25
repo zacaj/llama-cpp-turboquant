@@ -8476,6 +8476,64 @@ struct test_mul_mat_fusion : public test_case {
     }
 };
 
+// MUL_MAT -> [VIEW/RESHAPE] -> SILU/GELU -> MUL with another tensor, e.g. the gated delta net output gate
+// norm(o) * silu(z): the matvec can apply the activation and the multiply in its epilogue
+struct test_mul_mat_act_mul : public test_case {
+    const ggml_type type;
+    const ggml_unary_op act;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int view_kind;      // 0: none, 1: VIEW, 2: RESHAPE (split n into heads of n/4)
+    const bool act_first;     // MUL(act, other) instead of MUL(other, act)
+    const bool computed_other; // the multiplier is a node computed before the MUL_MAT instead of a leaf
+
+    test_mul_mat_act_mul(ggml_type type, ggml_unary_op act, int64_t m, int64_t n, int64_t k,
+                         int view_kind, bool act_first, bool computed_other)
+        : type(type), act(act), m(m), n(n), k(k), view_kind(view_kind), act_first(act_first),
+          computed_other(computed_other) {}
+
+    std::string vars() override {
+        return VARS_TO_STR8(type, act, m, n, k, view_kind, act_first, computed_other);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ACT_MUL";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t heads = 4;
+        std::array<int64_t, 3> ne_view = { n / heads, heads, m };
+
+        ggml_tensor * other = view_kind == 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m)
+                                             : ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne_view.data());
+        if (computed_other) {
+            // a node of its own, ordered before the MUL_MAT as in the models
+            other = ggml_scale(ctx, other, 0.5f);
+        }
+
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * mm  = ggml_mul_mat(ctx, w, cur);
+        if (view_kind == 1) {
+            mm = ggml_view_3d(ctx, mm, n / heads, heads, m, mm->nb[1] / heads, mm->nb[1], 0);
+        } else if (view_kind == 2) {
+            mm = ggml_reshape_3d(ctx, mm, n / heads, heads, m);
+        }
+        ggml_tensor * a   = ggml_unary(ctx, mm, act);
+        ggml_tensor * out = act_first ? ggml_mul(ctx, a, other) : ggml_mul(ctx, other, a);
+        // consume the result like the models do (the output projection)
+        out = ggml_scale(ctx, out, 2.0f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Fused gate/up/GLU with GGML_PREC_Q8 on src1, e.g. a W4A16 NVFP4 checkpoint (W4A8, see test_mul_mat_w4a8)
 struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
     using test_mul_mat_fusion::test_mul_mat_fusion;
@@ -13766,6 +13824,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     false, 1, 1, false, false, true, false, {1, 1}, false, type_gate));
                 test_cases.emplace_back(new test_mul_mat_fusion(type_up, glu_op, m_batch, 32, 256,
                     false, 1, 1, false, false, true, false, {4, 2}, false, type_gate));
+            }
+        }
+    }
+
+    // matvec + activation + multiply (gated delta net output gate): fused single token, plus a batch that must take
+    // the unfused path
+    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ2_S}) {
+        for (ggml_unary_op act : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_GELU}) {
+            for (int64_t m_batch : {1, 4}) {
+                for (int view_kind : {0, 1, 2}) {
+                    for (bool act_first : {false, true}) {
+                        for (bool computed_other : {false, true}) {
+                            if (act_first && computed_other) {
+                                continue; // the multiplier would be ordered between the MUL_MAT and the MUL
+                            }
+                            test_cases.emplace_back(new test_mul_mat_act_mul(type, act, m_batch, 128, 256,
+                                view_kind, act_first, computed_other));
+                        }
+                    }
+                }
             }
         }
     }
