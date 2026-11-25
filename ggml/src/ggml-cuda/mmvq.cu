@@ -1720,13 +1720,29 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t  q8_1_size   = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    // reuse the q8_1 copy of src1 when the previous MMVQ on this stream quantized the same tensor
+    ggml_backend_cuda_context::mmvq_q8_1_cache_entry & q8_1_cache = ctx.mmvq_q8_1_cache[ctx.curr_stream_no];
+    const bool q8_1_hit = q8_1_cache.src1 == src1 && q8_1_cache.data == src1->data && q8_1_cache.size == q8_1_size &&
+                          std::equal(src1->ne, src1->ne + GGML_MAX_DIMS, q8_1_cache.ne) &&
+                          std::equal(src1->nb, src1->nb + GGML_MAX_DIMS, q8_1_cache.nb);
+    if (!q8_1_hit) {
+        q8_1_cache.reset();
+        q8_1_cache.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_1_size);
+
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, q8_1_cache.buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+
+        q8_1_cache.src1 = src1;
+        q8_1_cache.data = src1->data;
+        q8_1_cache.size = q8_1_size;
+        std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, q8_1_cache.ne);
+        std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, q8_1_cache.nb);
     }
+    char * src1_q8_1 = q8_1_cache.buf->get();
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
@@ -1751,7 +1767,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
