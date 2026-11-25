@@ -1529,6 +1529,31 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // MMVQ: the last src1 quantized to q8_1 on each stream, reused by the next MMVQ on that stream that reads the
+    // same tensor (q/k/v, gate/up, ...). Reset for each graph evaluation and dropped when a node writes over the
+    // tensor (ggml_cuda_mmvq_q8_1_cache_check). Declared after pools so that it is destroyed first.
+    struct mmvq_q8_1_cache_entry {
+        const ggml_tensor * src1 = nullptr;
+        const void *        data = nullptr;
+        int64_t             ne[GGML_MAX_DIMS] = {};
+        size_t              nb[GGML_MAX_DIMS] = {};
+        size_t              size = 0;
+        std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
+
+        void reset() {
+            src1 = nullptr;
+            data = nullptr;
+            buf.reset();
+        }
+    };
+    mmvq_q8_1_cache_entry mmvq_q8_1_cache[GGML_CUDA_MAX_STREAMS];
+
+    void mmvq_q8_1_cache_reset() {
+        for (mmvq_q8_1_cache_entry & e : mmvq_q8_1_cache) {
+            e.reset();
+        }
+    }
 };
 
 struct ggml_cuda_mm_fusion_args_host {

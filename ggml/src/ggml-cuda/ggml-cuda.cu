@@ -5630,8 +5630,33 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// drop the cached q8_1 copies of MMVQ inputs that the nodes first..last (just computed) wrote over
+static void ggml_cuda_mmvq_q8_1_cache_check(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int first, int last) {
+    for (ggml_backend_cuda_context::mmvq_q8_1_cache_entry & e : cuda_ctx->mmvq_q8_1_cache) {
+        if (e.src1 == nullptr) {
+            continue;
+        }
+        const char * c0 = (const char *) e.data;
+        const char * c1 = c0 + ggml_nbytes(e.src1);
+        for (int j = first; j <= last; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (n == e.src1 || ggml_cuda_is_view_or_noop(n) || n->data == nullptr) {
+                continue;
+            }
+            const char * n0 = (const char *) n->data;
+            if (n0 < c1 && c0 < n0 + ggml_nbytes(n)) {
+                e.reset();
+                break;
+            }
+        }
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+
+    // cached MMVQ inputs only live for one graph evaluation
+    cuda_ctx->mmvq_q8_1_cache_reset();
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -5787,6 +5812,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                ggml_cuda_mmvq_q8_1_cache_check(cuda_ctx, cgraph, i, i + nodes_to_skip);
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -5820,12 +5846,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                ggml_cuda_mmvq_q8_1_cache_check(cuda_ctx, cgraph, i, i);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
             }
         }
+
+        cuda_ctx->mmvq_q8_1_cache_reset();
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
