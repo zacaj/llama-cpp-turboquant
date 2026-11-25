@@ -9556,13 +9556,16 @@ struct test_mul_mat_fusion : public test_case {
     std::array<int64_t, 2> batch_dims;
     const bool skip; // set some ids to a negative value (only for use_id)
     const ggml_type type_b; // type of the input
+    const ggml_type type_gate; // the dense gate weight's type (mixed-quant recipes give gate and up different types)
 
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
                         bool with_lane_scale = false, std::array<int64_t, 2> batch_dims = {4, 2}, bool skip = false,
-                        ggml_type type_b = GGML_TYPE_F32)
+                        ggml_type type_b = GGML_TYPE_F32, ggml_type type_gate = GGML_TYPE_COUNT)
     : type(type), glu_op(op), m(m), n(n), k(k), use_id(use_id), n_mats(n_mats), n_used(n_used), b(b), with_bias(with_bias),
-        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b) {
+        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b),
+        type_gate(type_gate == GGML_TYPE_COUNT ? type : type_gate) {
+        GGML_ASSERT(!use_id || this->type_gate == type);
         if (use_id) {
             GGML_ASSERT(n_used <= n_mats);
         }
@@ -9572,6 +9575,9 @@ struct test_mul_mat_fusion : public test_case {
         std::string s = VARS_TO_STR14(type, glu_op, m, n, k, use_id, n_mats, n_used, b, with_bias, with_gate, with_lane_scale, batch_dims, skip);
         if (type_b != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_b);
+        }
+        if (type_gate != type) {
+            s += "," + VAR_TO_STR(type_gate);
         }
         return s;
     }
@@ -9614,7 +9620,7 @@ struct test_mul_mat_fusion : public test_case {
             std::array<int64_t, 4> ne0      = { k, n, channels, samples };
 
             ggml_tensor * cur  = ggml_new_tensor(ctx, type_b, 4, ne.data());
-            ggml_tensor * gate = with_gate ? ggml_new_tensor(ctx, type, 4, ne0.data()) : nullptr;
+            ggml_tensor * gate = with_gate ? ggml_new_tensor(ctx, type_gate, 4, ne0.data()) : nullptr;
             ggml_tensor * up   = ggml_new_tensor(ctx, type, 4, ne0.data());
 
             auto build_lane_up = [&]() {
@@ -15703,6 +15709,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
+    }
+
+    // dense gate/up of different types (MMVQ applies the GLU to the finished gate output): single token, plus a
+    // batch that must take the unfused path
+    for (auto [type_up, type_gate] : std::initializer_list<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S}, {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_K}, {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS},
+            {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP}) {
+            for (int64_t m_batch : {1, 4}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type_up, glu_op, m_batch, 32, 256,
+                    false, 1, 1, false, false, true, false, {1, 1}, false, GGML_TYPE_F32, type_gate));
+                test_cases.emplace_back(new test_mul_mat_fusion(type_up, glu_op, m_batch, 32, 256,
+                    false, 1, 1, false, false, true, false, {4, 2}, false, GGML_TYPE_F32, type_gate));
+            }
+        }
     }
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
