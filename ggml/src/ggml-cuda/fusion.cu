@@ -2172,6 +2172,17 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// the first MUL_MAT/MUL_MAT_ID from node_idx on (within a short window), or nullptr
+static const ggml_tensor * ggml_cuda_next_mul_mat(const ggml_cgraph * cgraph, int node_idx) {
+    for (int j = node_idx; j < cgraph->n_nodes && j < node_idx + 64; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+            return n;
+        }
+    }
+    return nullptr;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2730,7 +2741,31 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        // when the next MUL_MAT reads the result on MMVQ, also write it as q8_1 into that MMVQ's input cache
+        ggml_backend_cuda_context::mmvq_q8_1_cache_entry & q8_1_cache = cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no];
+        const ggml_tensor * consumer = ggml_cuda_next_mul_mat(cgraph, i + 2);
+        const bool want_q8_1 = mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
+                               mul->ne[0] % MATRIX_ROW_PADDING == 0 && consumer && consumer->op == GGML_OP_MUL_MAT &&
+                               consumer->src[1] == mul && ggml_is_quantized(consumer->src[0]->type) &&
+                               ggml_cuda_should_fuse_mul_mat_vec_q(consumer, true);
+        if (want_q8_1) {
+            const size_t q8_1_size = ggml_nrows(mul) * mul->ne[0] * sizeof(block_q8_1)/QK8_1;
+            q8_1_cache.reset();
+            q8_1_cache.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(), q8_1_size);
+            if (ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul, q8_1_cache.buf->get())) {
+                q8_1_cache.src1 = mul;
+                q8_1_cache.data = mul->data;
+                q8_1_cache.size = q8_1_size;
+                std::copy(mul->ne, mul->ne + GGML_MAX_DIMS, q8_1_cache.ne);
+                std::copy(mul->nb, mul->nb + GGML_MAX_DIMS, q8_1_cache.nb);
+                q8_1_cache.fresh = true;
+            } else {
+                q8_1_cache.reset();
+            }
+        } else {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul);
+        }
         return 1;
     }
 

@@ -3310,6 +3310,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 // drop the cached q8_1 copies of MMVQ inputs that the nodes first..last (just computed) wrote over
 static void ggml_cuda_mmvq_q8_1_cache_check(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int first, int last) {
     for (ggml_backend_cuda_context::mmvq_q8_1_cache_entry & e : cuda_ctx->mmvq_q8_1_cache) {
+        if (e.fresh) {
+            // written by these nodes from their final output: their intermediates may alias it
+            e.fresh = false;
+            continue;
+        }
         if (e.src1 == nullptr) {
             continue;
         }
