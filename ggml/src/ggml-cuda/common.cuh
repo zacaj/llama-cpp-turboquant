@@ -1539,11 +1539,13 @@ struct ggml_backend_cuda_context {
         int64_t             ne[GGML_MAX_DIMS] = {};
         size_t              nb[GGML_MAX_DIMS] = {};
         size_t              size = 0;
+        bool                fresh = false; // just written by a producer (rms_norm), skip its own invalidation check
         std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
 
         void reset() {
-            src1 = nullptr;
-            data = nullptr;
+            src1  = nullptr;
+            data  = nullptr;
+            fresh = false;
             buf.reset();
         }
     };

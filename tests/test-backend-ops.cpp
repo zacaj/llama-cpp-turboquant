@@ -8591,6 +8591,43 @@ struct test_mul_mat_post_op : public test_case {
     }
 };
 
+// RMS_NORM -> MUL(weight) -> MUL_MAT(s): the fused norm can write the q8_1 input of the MMVQs that read it
+struct test_rms_norm_mul_mat : public test_case {
+    const ggml_type type;
+    const int64_t k; // norm width = MUL_MAT K
+    const int64_t n;
+    const int64_t m; // tokens
+    const bool two_mm; // a second MUL_MAT that reads the same norm output
+
+    test_rms_norm_mul_mat(ggml_type type, int64_t k, int64_t n, int64_t m, bool two_mm)
+        : type(type), k(k), n(n), m(m), two_mm(two_mm) {}
+
+    std::string vars() override { return VARS_TO_STR5(type, k, n, m, two_mm); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_MAT";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * h  = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), nw);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * out = ggml_mul_mat(ctx, w1, h);
+        if (two_mm) {
+            ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type, k, n);
+            out = ggml_add(ctx, out, ggml_mul_mat(ctx, w2, h));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Fused gate/up/GLU with GGML_PREC_Q8 on src1, e.g. a W4A16 NVFP4 checkpoint (W4A8, see test_mul_mat_w4a8)
 struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
     using test_mul_mat_fusion::test_mul_mat_fusion;
@@ -13923,6 +13960,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // rms_norm * weight -> MMVQ(s) (the norm writes the q8_1 input): widths with and without MATRIX_ROW_PADDING
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q8_0}) {
+        for (int64_t k : {512, 2048, 768}) {
+            for (int64_t m_batch : {1, 4}) {
+                for (bool two_mm : {false, true}) {
+                    test_cases.emplace_back(new test_rms_norm_mul_mat(type, k, 96, m_batch, two_mm));
                 }
             }
         }
