@@ -80,7 +80,8 @@ static __global__ void mul_mat_vec_f(
     const float * gate_scale = nullptr;
 
     if constexpr (has_fusion) {
-        use_gate = fusion.gate != nullptr;
+        // the gate dot product only for one column (see mul_mat_vec_q)
+        use_gate = ncols_dst == 1 && fusion.gate != nullptr;
         use_bias = fusion.x_bias != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr;
         if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
@@ -435,6 +436,9 @@ static __global__ void mul_mat_vec_f(
             }
         }
 
+        if (fusion.post_bias) {
+            value += static_cast<const float *>(fusion.post_bias)[row];
+        }
         switch (fusion.post_op) {
             case GGML_UNARY_OP_SILU:     value = ggml_cuda_op_silu_single(value);     break;
             case GGML_UNARY_OP_SIGMOID:  value = ggml_cuda_op_sigmoid_single(value);  break;
@@ -470,17 +474,14 @@ static void mul_mat_vec_f_switch_fusion(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
         fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.post_op != GGML_UNARY_OP_COUNT;
-    if constexpr (ncols_dst == 1) {
-        if (has_fusion) {
-            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y>, launch_params,
-                x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
-                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
-            return;
-       }
+    // more than one column: only fusions without per-row biases (the host checks it)
+    if (has_fusion) {
+        ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y>, launch_params,
+            x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
+            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+        return;
     }
-
-    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
     ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y>, launch_params,
         x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
@@ -739,7 +740,8 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     if (fusion) {
         GGML_ASSERT( !ids || dst->ne[2] == 1);
-        GGML_ASSERT(  ids || dst->ne[1] == 1);
+        // x_bias/gate_bias are indexed per column, so they need a single one; the rest takes up to MMVF_MAX_BATCH_SIZE
+        GGML_ASSERT(  ids || dst->ne[1] == 1 || (!fusion->x_bias && !fusion->gate_bias));
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
         if (fusion->x_bias) {
             GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
@@ -773,6 +775,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         if (fusion->post_op != GGML_UNARY_OP_COUNT) {
             GGML_ASSERT(!ids && !fusion->gate);
             fusion_local.post_op = fusion->post_op;
+        }
+        if (fusion->post_bias) {
+            GGML_ASSERT(fusion->post_op != GGML_UNARY_OP_COUNT);
+            GGML_ASSERT(fusion->post_bias->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->post_bias));
+            GGML_ASSERT(ggml_nelements(fusion->post_bias) == dst->ne[0]);
+            fusion_local.post_bias = fusion->post_bias->data;
         }
         if (fusion->post_mul) {
             GGML_ASSERT(fusion->post_op != GGML_UNARY_OP_COUNT);

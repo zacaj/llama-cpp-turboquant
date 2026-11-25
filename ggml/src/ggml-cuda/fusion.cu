@@ -111,7 +111,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
+// multi_col: the fusion has no per-row biases (indexed per column), so it also runs for MUL_MAT batches of up to
+// MMVF/MMVQ_MAX_BATCH_SIZE columns, e.g. speculative decoding verify batches
+static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr,
+                                                bool multi_col = false) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -135,8 +138,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
         return false;
     }
 
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 && !multi_col) {
         return false;
     }
 
@@ -148,7 +150,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool multi_col) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -165,8 +167,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 && !multi_col) {
         return false;
     }
 
@@ -183,8 +184,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 }
 
 // gate/up MUL_MATs + GLU whose weights differ in type (mixed-quant recipes give ffn_gate and ffn_up different types),
-// so the in-kernel gate dot product of the fused MMVQ can't take both. Instead the gate MUL_MAT runs on its own and
-// the up MUL_MAT applies the GLU to its output in the epilogue (fusion.gate_out): the GLU kernel is saved.
+// so the in-kernel gate dot product of the fused MMVQ can't take both, or that have more than one column, which the
+// in-kernel gate doesn't do. Instead the gate MUL_MAT runs on its own and the up MUL_MAT applies the GLU to its
+// output in the epilogue (fusion.gate_out): the GLU kernel is saved.
 static bool ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(const ggml_tensor * ffn_up, const ggml_tensor * ffn_gate,
                                                          const ggml_tensor * glu) {
     if (ffn_up->op != GGML_OP_MUL_MAT || ffn_gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
@@ -202,8 +204,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(const ggml_tensor * ffn
         default:
             return false;
     }
-    // same-type pairs take the regular fused path
-    if (ffn_up->src[0]->type == ffn_gate->src[0]->type || ffn_up->src[1] != ffn_gate->src[1]) {
+    // single-column same-type pairs take the in-kernel gate dot product instead
+    if ((ffn_up->src[0]->type == ffn_gate->src[0]->type && ffn_up->ne[1] == 1) || ffn_up->src[1] != ffn_gate->src[1]) {
         return false;
     }
     if (ffn_up->type != GGML_TYPE_F32 || ffn_gate->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
@@ -211,7 +213,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(const ggml_tensor * ffn
             !ggml_are_same_shape(ffn_up, glu) || !ggml_are_same_stride(ffn_up, glu)) {
         return false;
     }
-    return ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_gate);
+    return ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up, true) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_gate, true);
 }
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
@@ -1125,7 +1127,7 @@ static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int
                 (overlaps(mul, other) && (mul->data != other->data || ggml_nbytes(mul) != ggml_nbytes(other)))) {
             continue;
         }
-        if (!ggml_cuda_should_fuse_mul_mat_vec_q(mm)) {
+        if (!ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)) {
             return 0;
         }
         *multiplier = other;
@@ -1134,21 +1136,36 @@ static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int
     return 0;
 }
 
-// MUL_MAT -> [VIEW/RESHAPE] -> [ADD(row vector)] -> UNARY(SILU|SIGMOID|SOFTPLUS) -> [MUL(row vector)] for a single
-// token on MMVF: the epilogue adds the bias, applies the activation and the multiply (fusion.post_op/post_mul), e.g.
-// the gated delta net softplus(alpha + dt_bias) * ssm_a and sigmoid(beta). Returns the number of fused nodes (0: none).
+// MUL_MAT -> [VIEW/RESHAPE] -> [ADD(row vector)] -> UNARY(SILU|SIGMOID|SOFTPLUS) -> [MUL(row vector)] on MMVF: the
+// epilogue adds the bias, applies the activation and the multiply (fusion.post_bias/post_op/post_mul), e.g. the gated
+// delta net softplus(alpha + dt_bias) * ssm_a and sigmoid(beta). The row vectors broadcast over the columns (tokens).
+// Returns the number of fused nodes (0: none).
 static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int node_idx, const ggml_tensor ** bias,
                                                  const ggml_tensor ** post_mul, ggml_unary_op * post_op) {
     const ggml_tensor * mm = cgraph->nodes[node_idx];
-    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
-            ggml_nelements(mm) != mm->ne[0]) {
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
         return 0;
     }
     const int64_t nrows = mm->ne[0];
 
-    // a contiguous F32 vector with one value per row, so element order is the row order
-    const auto is_row_vec = [nrows](const ggml_tensor * t) {
-        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == nrows;
+    // a contiguous F32 node with the MUL_MAT's elements in the same order
+    const auto is_like_mm = [mm](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == ggml_nelements(mm);
+    };
+    // a contiguous F32 vector with one value per row that broadcasts over the columns of node: its dims are node's
+    // leading dims spanning the rows, then 1
+    const auto is_row_vec = [nrows](const ggml_tensor * t, const ggml_tensor * node) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != nrows) {
+            return false;
+        }
+        int64_t n = 1;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (n < nrows ? t->ne[d] != node->ne[d] : t->ne[d] != 1) {
+                return false;
+            }
+            n *= node->ne[d];
+        }
+        return true;
     };
     // the operand of a binary node that isn't prev, or nullptr
     const auto other_src = [](const ggml_tensor * node, const ggml_tensor * prev) -> const ggml_tensor * {
@@ -1174,14 +1191,14 @@ static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int
                 if (has_view) {
                     const ggml_tensor * view = cgraph->nodes[node_idx + n];
                     ok = (view->op == GGML_OP_VIEW || view->op == GGML_OP_RESHAPE) && view->src[0] == mm &&
-                         view->view_src == mm && view->view_offs == 0 && is_row_vec(view);
+                         view->view_src == mm && view->view_offs == 0 && is_like_mm(view);
                     ops[n++] = view->op;
                     prev     = view;
                 }
                 if (ok && has_add) {
                     const ggml_tensor * add = cgraph->nodes[node_idx + n];
                     b  = add->op == GGML_OP_ADD ? other_src(add, prev) : nullptr;
-                    ok = b != nullptr && b != prev && is_row_vec(b) && is_row_vec(add);
+                    ok = b != nullptr && b != prev && is_like_mm(add) && is_row_vec(b, add);
                     ops[n++] = GGML_OP_ADD;
                     prev     = add;
                 }
@@ -1189,7 +1206,7 @@ static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int
                     continue;
                 }
                 const ggml_tensor * unary = cgraph->nodes[node_idx + n];
-                if (unary->op != GGML_OP_UNARY || unary->src[0] != prev || !is_row_vec(unary)) {
+                if (unary->op != GGML_OP_UNARY || unary->src[0] != prev || !is_like_mm(unary)) {
                     continue;
                 }
                 const ggml_unary_op uop = ggml_get_unary_op(unary);
@@ -1201,7 +1218,7 @@ static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int
                 if (has_mul) {
                     const ggml_tensor * mul = cgraph->nodes[node_idx + n];
                     m = mul->op == GGML_OP_MUL ? other_src(mul, prev) : nullptr;
-                    if (m == nullptr || m == prev || !is_row_vec(m) || !is_row_vec(mul)) {
+                    if (m == nullptr || m == prev || !is_like_mm(mul) || !is_row_vec(m, mul)) {
                         continue;
                     }
                     ops[n++] = GGML_OP_MUL;
@@ -1212,7 +1229,7 @@ static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int
                         !ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, n_ops, out_nodes, 1)) {
                     continue;
                 }
-                if (!ggml_cuda_should_fuse_mul_mat_vec_f(mm)) {
+                if (!ggml_cuda_should_fuse_mul_mat_vec_f(mm, nullptr, true)) {
                     return 0;
                 }
                 *bias     = b;
@@ -2602,16 +2619,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * mm   = cgraph->nodes[i];
             const ggml_tensor * last = cgraph->nodes[i + n_post - 1];
 
-            // the result, bias and multiplier are contiguous vectors with one value per row: view them like the output
+            // the result is contiguous like the MUL_MAT output; the bias and multiplier are contiguous row vectors
             ggml_tensor dst_flat  = *mm;
             dst_flat.data         = last->data;
             ggml_tensor bias_flat = *mm;
             ggml_tensor mul_flat  = *mm;
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                bias_flat.ne[d] = mul_flat.ne[d] = 1;
+            }
 
             ggml_cuda_mm_fusion_args_host fusion_data{};
             if (bias) {
-                bias_flat.data     = bias->data;
-                fusion_data.x_bias = &bias_flat;
+                bias_flat.data        = bias->data;
+                fusion_data.post_bias = &bias_flat;
             }
             if (post_mul) {
                 mul_flat.data        = post_mul->data;

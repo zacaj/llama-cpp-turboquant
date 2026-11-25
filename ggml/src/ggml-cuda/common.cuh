@@ -1593,9 +1593,11 @@ struct ggml_cuda_mm_fusion_args_host {
     // gate_out holds the multiplier instead and the matvec result is the gate: dst = glu_op(acc) * gate_out
     // (e.g. a matvec followed by silu and a mul with a tensor computed before it)
     bool gate_out_is_up = false;
-    // MMVF only: dst = post_op(acc + x_bias) * post_mul[row] (post_mul optional), e.g. the gated delta net
-    // softplus(alpha + dt_bias) * ssm_a and sigmoid(beta). GGML_UNARY_OP_COUNT: none.
+    // MMVF only: dst = post_op(acc + post_bias[row]) * post_mul[row] (post_bias and post_mul optional, both broadcast
+    // over the columns), e.g. the gated delta net softplus(alpha + dt_bias) * ssm_a and sigmoid(beta).
+    // GGML_UNARY_OP_COUNT: none.
     ggml_unary_op post_op = GGML_UNARY_OP_COUNT;
+    const ggml_tensor * post_bias = nullptr;
     const ggml_tensor * post_mul = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
@@ -1613,6 +1615,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * gate_out = nullptr;
     bool gate_out_is_up = false;
     ggml_unary_op post_op = GGML_UNARY_OP_COUNT;
+    const void * post_bias = nullptr;
     const void * post_mul = nullptr;
 };
 
