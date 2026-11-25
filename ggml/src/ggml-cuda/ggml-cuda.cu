@@ -2368,6 +2368,38 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+// gate/up MUL_MATs + GLU whose weights differ in type (mixed-quant recipes give ffn_gate and ffn_up different types),
+// so the in-kernel gate dot product of the fused MMVQ can't take both. Instead the gate MUL_MAT runs on its own and
+// the up MUL_MAT applies the GLU to its output in the epilogue (fusion.gate_out): the GLU kernel is saved.
+static bool ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(const ggml_tensor * ffn_up, const ggml_tensor * ffn_gate,
+                                                         const ggml_tensor * glu) {
+    if (ffn_up->op != GGML_OP_MUL_MAT || ffn_gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    if (glu->src[0] != ffn_gate || glu->src[1] != ffn_up || ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+    switch (ggml_get_glu_op(glu)) {
+        case GGML_GLU_OP_SWIGLU:
+        case GGML_GLU_OP_GEGLU:
+        case GGML_GLU_OP_SWIGLU_OAI:
+        case GGML_GLU_OP_SWIGLU_CLAMP:
+            break;
+        default:
+            return false;
+    }
+    // same-type pairs take the regular fused path
+    if (ffn_up->src[0]->type == ffn_gate->src[0]->type || ffn_up->src[1] != ffn_gate->src[1]) {
+        return false;
+    }
+    if (ffn_up->type != GGML_TYPE_F32 || ffn_gate->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(ffn_up, ffn_gate) || !ggml_are_same_stride(ffn_up, ffn_gate) ||
+            !ggml_are_same_shape(ffn_up, glu) || !ggml_are_same_stride(ffn_up, glu)) {
+        return false;
+    }
+    return ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_gate);
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
@@ -4217,7 +4249,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
-        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu) ||
+                ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(ffn_up, ffn_gate, glu)) {
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -5041,6 +5074,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = up->src[2];
+
+            // before the same-type paths below, which assume one weight type: gate and up of different types run the
+            // gate MUL_MAT into its own node, then the up MUL_MAT applies the GLU to it
+            if (ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(up, gate, glu)) {
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, gate->src[0], gate->src[1], nullptr, gate);
+
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate_out  = gate;
+                fusion_data.glu_op    = ggml_get_glu_op(glu);
+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
