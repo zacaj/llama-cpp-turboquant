@@ -1590,6 +1590,9 @@ struct ggml_cuda_mm_fusion_args_host {
     // MMVQ only: the gate MUL_MAT's finished output (laid out like dst), applied with glu_op in the epilogue.
     // For gate/up weights of different types, which the in-kernel gate dot product (gate) can't handle.
     const ggml_tensor * gate_out = nullptr;
+    // gate_out holds the multiplier instead and the matvec result is the gate: dst = glu_op(acc) * gate_out
+    // (e.g. a matvec followed by silu and a mul with a tensor computed before it)
+    bool gate_out_is_up = false;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1604,6 +1607,7 @@ struct ggml_cuda_mm_fusion_args_device {
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
     const void * gate_out = nullptr;
+    bool gate_out_is_up = false;
 };
 
 struct ggml_cuda_kernel_launch_params {
