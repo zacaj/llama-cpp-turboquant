@@ -9788,6 +9788,63 @@ struct test_mul_mat_act_mul : public test_case {
     }
 };
 
+// MUL_MAT -> [RESHAPE] -> [ADD(row vector)] -> SILU/SIGMOID/SOFTPLUS -> [MUL(row vector)], e.g. the gated delta net
+// softplus(alpha + dt_bias) * ssm_a and sigmoid(beta): the matvec can apply all of it in its epilogue
+struct test_mul_mat_post_op : public test_case {
+    const ggml_type type;
+    const ggml_unary_op act;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool with_reshape;
+    const bool with_bias;
+    const bool with_mul;
+    const bool swap_operands; // ADD(bias, x) and MUL(vec, act) instead of ADD(x, bias) and MUL(act, vec)
+
+    test_mul_mat_post_op(ggml_type type, ggml_unary_op act, int64_t m, int64_t n, int64_t k,
+                         bool with_reshape, bool with_bias, bool with_mul, bool swap_operands)
+        : type(type), act(act), m(m), n(n), k(k), with_reshape(with_reshape), with_bias(with_bias), with_mul(with_mul),
+          swap_operands(swap_operands) {}
+
+    std::string vars() override {
+        return VARS_TO_STR9(type, act, m, n, k, with_reshape, with_bias, with_mul, swap_operands);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_POST_OP";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, cur);
+        if (with_reshape) {
+            out = ggml_reshape_3d(ctx, out, 1, n, m);
+        }
+        // the row vectors broadcast over the tokens, shaped like one token of out
+        if (with_bias) {
+            ggml_tensor * bias = with_reshape ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n)
+                                              : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            out = swap_operands ? ggml_add(ctx, bias, out) : ggml_add(ctx, out, bias);
+        }
+        out = ggml_unary(ctx, out, act);
+        if (with_mul) {
+            ggml_tensor * vec = with_reshape ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n)
+                                             : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            out = swap_operands ? ggml_mul(ctx, vec, out) : ggml_mul(ctx, out, vec);
+        }
+        // consume the result like the models do
+        out = ggml_scale(ctx, out, 2.0f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Fused gate/up/GLU with GGML_PREC_Q8 on src1, e.g. a W4A16 NVFP4 checkpoint (W4A8, see test_mul_mat_w4a8)
 struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
     using test_mul_mat_fusion::test_mul_mat_fusion;
@@ -15797,6 +15854,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                             }
                             test_cases.emplace_back(new test_mul_mat_act_mul(type, act, m_batch, 128, 256,
                                 view_kind, act_first, computed_other));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // matvec + [bias] + activation + [row-vector multiply] (gated delta net alpha/beta): fused single token, plus a
+    // batch that must take the unfused path
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (ggml_unary_op act : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS}) {
+            for (int64_t m_batch : {1, 4}) {
+                for (bool with_reshape : {false, true}) {
+                    for (bool with_bias : {false, true}) {
+                        for (bool with_mul : {false, true}) {
+                            for (bool swap_operands : {false, true}) {
+                                // only src1 broadcasts, so the row vectors go first only when there is one token
+                                if (swap_operands && ((!with_bias && !with_mul) || m_batch != 1)) {
+                                    continue;
+                                }
+                                test_cases.emplace_back(new test_mul_mat_post_op(type, act, m_batch, 48, 256,
+                                    with_reshape, with_bias, with_mul, swap_operands));
+                            }
                         }
                     }
                 }
