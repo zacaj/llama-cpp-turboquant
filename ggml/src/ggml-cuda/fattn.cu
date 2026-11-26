@@ -224,6 +224,29 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_MUSA)
 }
 
+bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED(dst);
+    return false;
+#else
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    // one index list per query: worth it once the gather skips most of the cache
+    return Q->ne[1] == 1 && mask != nullptr && n_kv_max > 0 && dst->src[5] == nullptr && dst->src[6] == nullptr &&
+        max_bias == 0.0f && logit_softcap == 0.0f && mask->ne[0] == K->ne[1] && mask->ne[2] == 1 &&
+        K->ne[1] >= std::max<int64_t>(4096, 2LL*n_kv_max);
+#endif // GGML_USE_MUSA
+}
+
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -856,6 +879,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
         }
         return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // without the sparse MMA kernel, a single query reads only the finite mask entries in the vector kernel
+    if (can_use_vector_kernel && ggml_cuda_flash_attn_ext_vec_shall_use_sparse(dst)) {
+        return BEST_FATTN_KERNEL_VEC;
     }
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
