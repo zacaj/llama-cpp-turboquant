@@ -9898,6 +9898,35 @@ struct test_mul_mat_gated_add : public test_case {
     }
 };
 
+// RMS_NORM -> SCALE of two views of one tensor (the gated delta net q and k head norms), fused into one launch
+struct test_rms_norm_scale_pair : public test_case {
+    const int64_t ncols;
+    const int64_t nrows;
+
+    test_rms_norm_scale_pair(int64_t ncols, int64_t nrows) : ncols(ncols), nrows(nrows) {}
+
+    std::string vars() override { return VARS_TO_STR2(ncols, nrows); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_SCALE_PAIR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols*nrows*3);
+        x = ggml_silu(ctx, x); // computed in the graph, like the conv output
+        ggml_tensor * q = ggml_view_2d(ctx, x, ncols, nrows, ncols*sizeof(float), 0);
+        ggml_tensor * qn = ggml_scale(ctx, ggml_rms_norm(ctx, q, 1e-6f), 0.125f);
+        ggml_tensor * k = ggml_view_2d(ctx, x, ncols, nrows, ncols*sizeof(float), ncols*nrows*sizeof(float));
+        ggml_tensor * kn = ggml_scale(ctx, ggml_rms_norm(ctx, k, 1e-6f), 1.0f);
+        ggml_tensor * out = ggml_add(ctx, qn, kn);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // DSV4_HC_PRE -> MUL_MAT(s): the hyper-connection mix can write the q8_1 input of the MMVQs that read it
 struct test_dsv4_hc_pre_mul_mat : public test_case {
     const ggml_type type;
@@ -15988,6 +16017,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     }
                 }
             }
+        }
+    }
+
+    for (int64_t ncols : {128, 132, 2048}) {
+        for (int64_t nrows : {1, 16}) {
+            test_cases.emplace_back(new test_rms_norm_scale_pair(ncols, nrows));
         }
     }
 
