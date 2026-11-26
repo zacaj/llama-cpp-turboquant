@@ -4808,7 +4808,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
-// try and fuse nodes and return the number of nodes to skip
 // the first MUL_MAT/MUL_MAT_ID from node_idx on (within a short window), or nullptr
 static const ggml_tensor * ggml_cuda_next_mul_mat(const ggml_cgraph * cgraph, int node_idx) {
     for (int j = node_idx; j < cgraph->n_nodes && j < node_idx + 64; ++j) {
@@ -4820,6 +4819,22 @@ static const ggml_tensor * ggml_cuda_next_mul_mat(const ggml_cgraph * cgraph, in
     return nullptr;
 }
 
+// whether a MUL_MAT/MUL_MAT_ID with quantized weights reads t as src1 within a short window from node_idx on
+static bool ggml_cuda_quantized_mul_mat_reads(const ggml_cgraph * cgraph, int node_idx, const ggml_tensor * t) {
+    for (int j = node_idx; j < cgraph->n_nodes && j < node_idx + 64; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[1]->data == t->data &&
+                ggml_is_quantized(n->src[0]->type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// a single node handled by ggml_cuda_try_fuse (it skips no further node)
+static constexpr int GGML_CUDA_FUSED_SINGLE = -1;
+
+// try and fuse nodes and return the number of nodes to skip (or GGML_CUDA_FUSED_SINGLE)
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -4827,6 +4842,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // the hyper-connection mix feeds quantized matvecs (q/k/v, z, the experts): also write it as q8_1 into their input
+    // cache, one token
+    if (node->op == GGML_OP_DSV4_HC_PRE && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            node->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nrows(node) == 1 &&
+            ggml_cuda_quantized_mul_mat_reads(cgraph, i + 1, node)) {
+        const size_t q8_1_size = node->ne[0] * sizeof(block_q8_1)/QK8_1;
+        ggml_backend_cuda_context::mmvq_q8_1_cache_entry & entry =
+            cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no].alloc(cuda_ctx->pool(), q8_1_size);
+        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, entry.buf->get());
+        entry.set(node, q8_1_size);
+        entry.fresh = true;
+        return GGML_CUDA_FUSED_SINGLE;
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
@@ -6007,9 +6036,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                const bool fused_single = nodes_to_skip == GGML_CUDA_FUSED_SINGLE;
+                if (fused_single) {
+                    nodes_to_skip = 0;
+                }
                 ggml_cuda_mmvq_q8_1_cache_check(cuda_ctx, cgraph, i, i + nodes_to_skip);
 
-                if (nodes_to_skip != 0) {
+                if (nodes_to_skip != 0 || fused_single) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
