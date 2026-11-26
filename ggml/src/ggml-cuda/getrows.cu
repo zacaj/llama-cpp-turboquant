@@ -498,3 +498,92 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
 }
+
+// GET_ROWS of n rows -> sum of the rows, added in the order of `order` -> SCALE: the mean of a few gathered rows
+// (the pooled indexer key) in one kernel instead of a gather, a copy, n - 1 adds and a scale.
+struct get_rows_pool_order {
+    int32_t r[GGML_CUDA_GET_ROWS_POOL_MAX];
+};
+
+// element i of a row of type `type`, dequantized like the plain get_rows kernels
+template<ggml_type type>
+static __device__ __forceinline__ float get_rows_pool_load(const char * row, const int64_t i) {
+    if constexpr (type == GGML_TYPE_F32) {
+        return ((const float *) row)[i];
+    } else if constexpr (type == GGML_TYPE_F16) {
+        return ggml_cuda_cast<float>(((const half *) row)[i]);
+    } else {
+        static_assert(type == GGML_TYPE_Q8_0, "unsupported type");
+        const block_q8_0 * x = (const block_q8_0 *) row + i/QK8_0;
+        float v = x->qs[i%QK8_0];
+        v *= (float) x->d;
+        return v;
+    }
+}
+
+template<ggml_type type>
+static __global__ void k_get_rows_pool(
+        const char * src0, const int32_t * ids, const int64_t s10, float * dst,
+        const int64_t ne00, const size_t nb01, const int n, const get_rows_pool_order order,
+        const float scale, const float bias) {
+    ggml_cuda_pdl_lc();
+    const int64_t i00 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i00 >= ne00) {
+        return;
+    }
+    const auto row = [&](const int k) {
+        return get_rows_pool_load<type>(src0 + ids[order.r[k]*s10]*nb01, i00);
+    };
+    float acc = row(0);
+    for (int k = 1; k < n; ++k) {
+        acc = acc + row(k);
+    }
+    dst[i00] = scale * acc + bias;
+}
+
+bool ggml_cuda_op_get_rows_pool(ggml_backend_cuda_context & ctx, const ggml_tensor * get_rows, const int32_t * order,
+                                int n, ggml_tensor * scale) {
+    const ggml_tensor * src0 = get_rows->src[0];
+    const ggml_tensor * src1 = get_rows->src[1];
+    if (n < 1 || n > GGML_CUDA_GET_ROWS_POOL_MAX || get_rows->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+            (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_Q8_0) ||
+            src1->type != GGML_TYPE_I32 || src0->nb[0] != ggml_type_size(src0->type) || ggml_nrows(get_rows) != n || ggml_nelements(src1) != n ||
+            !ggml_is_contiguous(scale) || ggml_nelements(scale) != get_rows->ne[0] ||
+            get_rows->ne[0] % ggml_blck_size(src0->type) != 0) {
+        return false;
+    }
+    const auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data;
+        const char * y0 = (const char *) y->data;
+        return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
+    };
+    if (overlaps(scale, src0) || overlaps(scale, src1)) {
+        return false;
+    }
+    get_rows_pool_order ord;
+    for (int k = 0; k < n; ++k) {
+        ord.r[k] = order[k];
+    }
+    float s;
+    float b;
+    memcpy(&s, (const float *) scale->op_params + 0, sizeof(float));
+    memcpy(&b, (const float *) scale->op_params + 1, sizeof(float));
+
+    const int64_t ne00 = get_rows->ne[0];
+    const int block_size = CUDA_GET_ROWS_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params(dim3((ne00 + block_size - 1) / block_size, 1, 1),
+                                                      dim3(block_size, 1, 1), 0, ctx.stream());
+    const int64_t s10 = src1->nb[0] / sizeof(int32_t);
+    const auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch_params, (const char *) src0->data, (const int32_t *) src1->data, s10,
+            (float *) scale->data, ne00, src0->nb[1], n, ord, s, b);
+    };
+    switch (src0->type) {
+        case GGML_TYPE_F32:  launch(k_get_rows_pool<GGML_TYPE_F32>);  break;
+        case GGML_TYPE_F16:  launch(k_get_rows_pool<GGML_TYPE_F16>);  break;
+        case GGML_TYPE_Q8_0: launch(k_get_rows_pool<GGML_TYPE_Q8_0>); break;
+        default: GGML_ABORT("unreachable");
+    }
+    return true;
+}

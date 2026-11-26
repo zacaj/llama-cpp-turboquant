@@ -2,6 +2,7 @@
 
 #define CUDA_GET_ROWS_BLOCK_SIZE 256
 #define CUDA_GET_ROWS_BACK_BLOCK_SIZE 256
+#define GGML_CUDA_GET_ROWS_POOL_MAX 8
 
 void get_rows_cuda(
         const void * src0_d, ggml_type src0_type, const int32_t * src1_d, void * dst_d, ggml_type dst_type,
@@ -13,3 +14,7 @@ void get_rows_cuda(
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// GET_ROWS of n rows -> their sum in the row order `order` -> SCALE, written to the scale output; false if unsupported
+bool ggml_cuda_op_get_rows_pool(ggml_backend_cuda_context & ctx, const ggml_tensor * get_rows, const int32_t * order,
+                                int n, ggml_tensor * scale);
