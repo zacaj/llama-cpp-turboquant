@@ -93,8 +93,9 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // unary_src, if given, is read in place of unary_node->src[0]: a view with contiguous rows that a CONT made unary_node's
 // input from (CONT -> UNARY -> MUL in one kernel), the other MUL operand and the output then must be contiguous
+// q8_1, if given, also receives the f32 output (contiguous, a multiple of QK8_1 elements) quantized as by quantize_q8_1
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
-                            const ggml_tensor * unary_src = nullptr);
+                            const ggml_tensor * unary_src = nullptr, void * q8_1 = nullptr);
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
