@@ -9898,6 +9898,39 @@ struct test_mul_mat_gated_add : public test_case {
     }
 };
 
+// CONCAT(state, x^T) -> VIEW(last K-1 columns) -> CPY(new state): the recurrent convolution state update, fused
+struct test_concat_state_update : public test_case {
+    const int64_t k1;   // K-1 state columns
+    const int64_t c;    // channels
+    const int64_t t;    // tokens
+    const bool    dst_view;
+
+    test_concat_state_update(int64_t k1, int64_t c, int64_t t, bool dst_view) : k1(k1), c(c), t(t), dst_view(dst_view) {}
+
+    std::string vars() override { return VARS_TO_STR4(k1, c, t, dst_view); }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return "CONCAT_STATE_UPDATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k1, c);
+        ggml_tensor * x     = ggml_silu(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c, t));
+        ggml_tensor * cat   = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0); // [k1 + t, c]
+        ggml_tensor * last  = ggml_view_2d(ctx, cat, k1, c, cat->nb[1], t*ggml_element_size(cat));
+        ggml_tensor * dst   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k1*c + (dst_view ? 8 : 0));
+        ggml_tensor * dstv  = dst_view ? ggml_view_1d(ctx, dst, k1*c, 0) : ggml_reshape_1d(ctx, dst, k1*c);
+        ggml_tensor * cp    = ggml_cpy(ctx, last, dstv);
+        ggml_tensor * out   = ggml_add(ctx, ggml_reshape_2d(ctx, cp, k1, c),
+                                       ggml_cont(ctx, ggml_view_2d(ctx, cat, k1, c, cat->nb[1], 0)));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // RMS_NORM -> SCALE of two views of one tensor (the gated delta net q and k head norms), fused into one launch
 struct test_rms_norm_scale_pair : public test_case {
     const int64_t ncols;
@@ -16020,6 +16053,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int64_t t : {1, 3}) {
+        for (bool dst_view : {false, true}) {
+            test_cases.emplace_back(new test_concat_state_update(3, 10240, t, dst_view));
+            test_cases.emplace_back(new test_concat_state_update(9, 100, t, dst_view));
+        }
+    }
     for (int64_t ncols : {128, 132, 2048}) {
         for (int64_t nrows : {1, 16}) {
             test_cases.emplace_back(new test_rms_norm_scale_pair(ncols, nrows));

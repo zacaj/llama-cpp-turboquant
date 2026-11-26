@@ -359,3 +359,75 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 }
+
+// CONCAT(state, x) along dim 0 -> VIEW(the last ne0 - offs columns of each row) -> CPY into a contiguous tensor: the
+// convolution state update of the recurrent layers ([K-1 + T, C] = [state | new tokens], then the new state is the last
+// K-1 columns). One thread per concat element writes it and, when it is in the view, its new-state copy.
+static __global__ void concat_state_update_f32(
+        const float * a, const int64_t na0, const int64_t sa1,
+        const float * b, const int64_t sb0, const int64_t sb1,
+        float * out, const int64_t n0, const int64_t n1,
+        float * state, const int64_t offs, const int64_t nv0) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= n0*n1) {
+        return;
+    }
+    const int64_t i0 = idx % n0;
+    const int64_t i1 = idx / n0;
+
+    ggml_cuda_pdl_sync();
+    const float v = i0 < na0 ? a[i0 + i1*sa1] : b[(i0 - na0)*sb0 + i1*sb1];
+    out[idx] = v;
+    if (i0 >= offs && i0 < offs + nv0) {
+        state[(i0 - offs) + i1*nv0] = v;
+    }
+}
+
+bool ggml_cuda_op_concat_state_update(ggml_backend_cuda_context & ctx, ggml_tensor * concat, const ggml_tensor * view,
+                                      ggml_tensor * cpy) {
+    const ggml_tensor * a     = concat->src[0];
+    const ggml_tensor * b     = concat->src[1];
+    const ggml_tensor * state = cpy->src[1];
+    if (((const int32_t *) concat->op_params)[0] != 0) {
+        return false;
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ a, b, concat, view, state, cpy }) {
+        if (t->type != GGML_TYPE_F32 || t->ne[2] != 1 || t->ne[3] != 1) {
+            return false;
+        }
+    }
+    if (!ggml_is_contiguous(state) ||
+            !ggml_is_contiguous(concat) || a->nb[0] != sizeof(float) || cpy->data != state->data) {
+        return false;
+    }
+    // the view: rows of the concat output, a column range of each
+    const int64_t n0 = concat->ne[0];
+    const int64_t n1 = concat->ne[1];
+    if (view->view_src != concat || view->src[0] != concat || view->nb[0] != sizeof(float) ||
+            view->nb[1] != concat->nb[1] || view->ne[1] != n1 || view->view_offs % sizeof(float) != 0 ||
+            (int64_t) (view->view_offs / sizeof(float)) + view->ne[0] > n0 || ggml_nelements(state) != ggml_nelements(view)) {
+        return false;
+    }
+    // the new state must not overlap what is read or the concat output
+    const auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data;
+        const char * y0 = (const char *) y->data;
+        return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
+    };
+    if (overlaps(state, a) || overlaps(state, b) || overlaps(state, concat) || overlaps(concat, a) ||
+            overlaps(concat, b)) {
+        return false;
+    }
+
+    const int64_t n = n0*n1;
+    const int block_size = CUDA_CONCAT_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params(dim3((n + block_size - 1) / block_size, 1, 1),
+                                                      dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(concat_state_update_f32, launch_params,
+        (const float *) a->data, a->ne[0], (int64_t) (a->nb[1] / sizeof(float)),
+        (const float *) b->data, (int64_t) (b->nb[0] / sizeof(float)), (int64_t) (b->nb[1] / sizeof(float)),
+        (float *) concat->data, n0, n1,
+        (float *) state->data, (int64_t) (view->view_offs / sizeof(float)), view->ne[0]);
+    return true;
+}

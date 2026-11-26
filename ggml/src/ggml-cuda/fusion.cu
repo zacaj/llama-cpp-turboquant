@@ -1,6 +1,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
+#include "concat.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
@@ -2942,6 +2943,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
         ggml_cuda_op_rms_norm_scale_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // CONCAT -> VIEW -> [VIEW of the destination] -> CPY: the recurrent convolution state update in one kernel
+    if (node->op == GGML_OP_CONCAT && i + 2 < cgraph->n_nodes) {
+        const ggml_tensor * view = cgraph->nodes[i + 1];
+        for (const int k : { 2, 3 }) {
+            if (i + k >= cgraph->n_nodes) {
+                break;
+            }
+            ggml_tensor * cpy = cgraph->nodes[i + k];
+            if (view->op == GGML_OP_VIEW && view->src[0] == node && cpy->op == GGML_OP_CPY && cpy->src[0] == view &&
+                    (k == 2 || (cgraph->nodes[i + 2]->op == GGML_OP_VIEW && cgraph->nodes[i + 2] == cpy->src[1])) &&
+                    ggml_cuda_op_concat_state_update(*cuda_ctx, node, view, cpy)) {
+                return k;
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
