@@ -425,6 +425,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_MOE_CACHE_LOOKUP,
+        GGML_OP_MOE_CACHE_MERGE,
 
         GGML_OP_UNARY,
 
@@ -2609,10 +2610,23 @@ extern "C" {
 
     // MoE expert cache lookup (see ggml-moe-cache.h): the slots of the selected experts ids (I32), the misses take
     // victim slots and are copied there from the host experts; updates state (I32, device) in place
+    // with a doorbell for the layer, the misses past the budget of the layer are computed on the CPU from x, the expert
+    // input (F32 [n_embd, n_tokens]), their slots hold another expert of the token; x may be NULL without a doorbell
     // params: GGML_MOE_CACHE_N_PARAMS values of enum ggml_moe_cache_param
     GGML_API struct ggml_tensor * ggml_moe_cache_lookup(
             struct ggml_context * ctx,
             struct ggml_tensor  * ids,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * x,
+            const int32_t       * params);
+
+    // the experts (F32 [n_embd, n_expert_used, n_tokens]) computed on the device from the slots of a lookup, with the
+    // rows of the misses left to the CPU replaced by the ones it computed, once its doorbell says they are written
+    // params: those of the lookup
+    GGML_API struct ggml_tensor * ggml_moe_cache_merge(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * experts,
+            struct ggml_tensor  * slots,
             struct ggml_tensor  * state,
             const int32_t       * params);
 

@@ -2592,8 +2592,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+    llama_moe_cache_lookup cache;
+    if (moe_cache != nullptr) {
+        // the CPU workers compute plain SwiGLU experts from the host weights (see llama_moe_cache::build_lookup)
+        const auto plain = [&](ggml_tensor * w) {
+            if (w == nullptr) {
+                return true;
+            }
+            for (const auto & lora : *loras) {
+                if (lora.first->get_weight(w) != nullptr) {
+                    return false;
+                }
+            }
+            return get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr && (hdmd == nullptr || hdmd->rot.find(w) == hdmd->rot.end());
+        };
+        const bool cpu_ok = type_op == LLM_FFN_SILU && (gate_exps != nullptr || gate_up_exps != nullptr) &&
+            !weight_before_ffn && !up_exps_b && !gate_exps_b && !gate_up_exps_b &&
+            (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f) &&
+            arch != LLM_ARCH_MISTRAL4 && arch != LLM_ARCH_MELLUM && arch != LLM_ARCH_FLINT && arch != LLM_ARCH_LAGUNA &&
+            plain(up_exps) && plain(gate_exps) && plain(down_exps) && plain(gate_up_exps);
+        cache = moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, cur, cpu_ok },
+            selected_experts);
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
