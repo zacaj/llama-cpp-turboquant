@@ -9931,6 +9931,63 @@ struct test_concat_state_update : public test_case {
     }
 };
 
+// GET_ROWS of n rows -> RESHAPE -> CONT(row) + rows in some order -> SCALE: the mean of gathered rows, fused
+struct test_get_rows_pool : public test_case {
+    const ggml_type type;
+    const int64_t ncols;
+    const int64_t m;     // rows of the source
+    const bool reorder;  // add the rows in a permuted order
+    const int n = 4;
+
+    test_get_rows_pool(ggml_type type, int64_t ncols, int64_t m, bool reorder)
+        : type(type), ncols(ncols), m(m), reorder(reorder) {}
+
+    std::string vars() override { return VARS_TO_STR4(type, ncols, m, reorder); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_POOL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // a view of every other row block, like the raw half of the indexer key cache
+        ggml_tensor * src  = ggml_new_tensor_2d(ctx, type, 2*ncols, m);
+        ggml_tensor * srcv = ggml_view_2d(ctx, src, ncols, m, src->nb[1], 0);
+        ggml_tensor * ids  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+        ggml_tensor * rows = ggml_reshape_2d(ctx, ggml_get_rows(ctx, srcv, ids), ncols, n);
+        const int order_plain[4] = { 0, 1, 2, 3 };
+        const int order_perm[4]  = { 2, 0, 3, 1 };
+        const int * order = reorder ? order_perm : order_plain;
+        const auto row = [&](int r) { return ggml_view_1d(ctx, rows, ncols, r*rows->nb[1]); };
+        ggml_tensor * acc = ggml_cont(ctx, row(order[0]));
+        for (int k = 1; k < n; ++k) {
+            acc = ggml_add(ctx, acc, row(order[k]));
+        }
+        ggml_tensor * out = ggml_scale(ctx, acc, 1.0f/n);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % m;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // RMS_NORM -> SCALE of two views of one tensor (the gated delta net q and k head norms), fused into one launch
 struct test_rms_norm_scale_pair : public test_case {
     const int64_t ncols;
@@ -16057,6 +16114,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool dst_view : {false, true}) {
             test_cases.emplace_back(new test_concat_state_update(3, 10240, t, dst_view));
             test_cases.emplace_back(new test_concat_state_update(9, 100, t, dst_view));
+        }
+    }
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
+        for (bool reorder : {false, true}) {
+            test_cases.emplace_back(new test_get_rows_pool(type, 128, 512, reorder));
+            test_cases.emplace_back(new test_get_rows_pool(type, 320, 7, reorder));
         }
     }
     for (int64_t ncols : {128, 132, 2048}) {

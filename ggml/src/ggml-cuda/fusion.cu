@@ -5,6 +5,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "getrows.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
@@ -2943,6 +2944,57 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
         ggml_cuda_op_rms_norm_scale_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // GET_ROWS of n rows -> [RESHAPE] -> VIEW row, CONT -> (VIEW row, ADD) x (n - 1) -> SCALE: the mean of gathered rows
+    // (the pooled indexer key) in one kernel
+    if (node->op == GGML_OP_GET_ROWS && node->type == GGML_TYPE_F32 && node->ne[1] >= 2 &&
+            node->ne[1] <= GGML_CUDA_GET_ROWS_POOL_MAX && node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_is_contiguous(node)) {
+        const int n = (int) node->ne[1];
+        int j = i + 1;
+        const ggml_tensor * rows = node;
+        bool ok;
+        if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_RESHAPE && cgraph->nodes[j]->src[0] == node &&
+                ggml_are_same_shape(cgraph->nodes[j], node)) {
+            rows = cgraph->nodes[j];
+            ok = ggml_node_has_n_uses(cgraph, i, 1) && ggml_node_get_use_count(cgraph, j) == n; // a reshape is a view
+            j++;
+        } else {
+            ok = ggml_node_has_n_uses(cgraph, i, n);
+        }
+        // the row a view of `rows` reads, or -1
+        const auto row_of = [&](const ggml_tensor * v) {
+            if (v->op != GGML_OP_VIEW || v->src[0] != rows || v->ne[0] != rows->ne[0] || ggml_nrows(v) != 1 ||
+                    v->nb[0] != sizeof(float) || v->view_offs % rows->nb[1] != 0) {
+                return -1;
+            }
+            const int64_t r = (int64_t) (v->view_offs / rows->nb[1]);
+            return r < n ? (int) r : -1;
+        };
+        int32_t order[GGML_CUDA_GET_ROWS_POOL_MAX];
+        const ggml_tensor * acc = nullptr;
+        for (int k = 0; ok && k < n; ++k, j += 2) {
+            if (j + 1 >= cgraph->n_nodes) {
+                ok = false;
+                break;
+            }
+            const ggml_tensor * v = cgraph->nodes[j];
+            const ggml_tensor * t = cgraph->nodes[j + 1];
+            order[k] = row_of(v);
+            ok = order[k] >= 0 && ggml_node_get_use_count(cgraph, j) == 1 && ggml_node_has_n_uses(cgraph, j + 1, 1) &&
+                 t->type == GGML_TYPE_F32 && ggml_nelements(t) == rows->ne[0] && ggml_is_contiguous(t);
+            if (ok && k == 0) {
+                ok = t->op == GGML_OP_CONT && t->src[0] == v;
+            } else if (ok) {
+                ok = t->op == GGML_OP_ADD && ((t->src[0] == acc && t->src[1] == v) || (t->src[0] == v && t->src[1] == acc));
+            }
+            acc = t;
+        }
+        if (ok && j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_SCALE && cgraph->nodes[j]->src[0] == acc &&
+                ggml_cuda_op_get_rows_pool(*cuda_ctx, node, order, n, cgraph->nodes[j])) {
+            return j + 1 - i;
+        }
     }
 
     // CONCAT -> VIEW -> [VIEW of the destination] -> CPY: the recurrent convolution state update in one kernel
