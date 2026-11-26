@@ -952,3 +952,100 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+// two RMS_NORM -> SCALE of same-width rows in one launch (e.g. the gated delta net q and k head norms): block b < nrows0
+// normalizes row b of the first set, the others the second set; one float4 per thread, computed exactly as the
+// vectorized rms_norm_f32 with do_scale does for these rows
+template <int block_size>
+static __global__ void rms_norm_scale_pair_f32(
+        const float * x0, float * dst0, const int64_t s0, const int nrows0, const float scale0,
+        const float * x1, float * dst1, const int64_t s1, const float scale1, const int ncols, const float eps) {
+    ggml_cuda_pdl_lc();
+    __shared__ float s_sum[32];
+
+    const bool    second = (int) blockIdx.x >= nrows0;
+    const int64_t row    = second ? blockIdx.x - nrows0 : blockIdx.x;
+    const float * xc     = (second ? x1 : x0) + row*(second ? s1 : s0);
+    float       * dstc   = (second ? dst1 : dst0) + row*ncols;
+    const float scale_out = second ? scale1 : scale0;
+    const int   i         = threadIdx.x;
+    const int   ncols4    = ncols / 4;
+
+    ggml_cuda_pdl_sync();
+
+    float4 xs  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  tmp = 0.0f;
+    if (i < ncols4) {
+        xs = ((const float4 *) xc)[i];
+        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+    if (i < ncols4) {
+        float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+        r.x *= scale_out;
+        r.y *= scale_out;
+        r.z *= scale_out;
+        r.w *= scale_out;
+        ((float4 *) dstc)[i] = r;
+    }
+}
+
+bool ggml_cuda_op_rms_norm_scale_pair(ggml_backend_cuda_context & ctx, ggml_tensor * rms0, ggml_tensor * scale0,
+                                      ggml_tensor * rms1, ggml_tensor * scale1) {
+    const ggml_tensor * x0 = rms0->src[0];
+    const ggml_tensor * x1 = rms1->src[0];
+    float eps0, eps1;
+    memcpy(&eps0, rms0->op_params, sizeof(float));
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+    const int64_t ncols = x0->ne[0];
+    if (eps0 != eps1 || x1->ne[0] != ncols || ncols % 4 != 0 || ncols / 4 > 1024 ||
+            ggml_get_op_params_f32(scale0, 1) != 0.0f || ggml_get_op_params_f32(scale1, 1) != 0.0f) {
+        return false;
+    }
+    // F32 rows of one width with one stride (nb[2], nb[3] follow from nb[1] where they matter), into contiguous outputs,
+    // 16-byte aligned
+    const auto rows_ok = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] % 16 == 0 &&
+               (t->ne[2] == 1 || t->nb[2] == t->nb[1]*t->ne[1]) &&
+               (t->ne[3] == 1 || t->nb[3] == (t->ne[2] == 1 ? t->nb[1]*t->ne[1] : t->nb[2]*t->ne[2])) &&
+               ((uintptr_t) t->data) % 16 == 0;
+    };
+    const auto out_ok = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ((uintptr_t) t->data) % 16 == 0;
+    };
+    if (!rows_ok(x0) || !rows_ok(x1) || !out_ok(scale0) || !out_ok(scale1)) {
+        return false;
+    }
+    // the blocks of one set must not write what the other set reads
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    if (overlaps(scale0, x1) || overlaps(scale1, x0) || overlaps(scale0, scale1) ||
+            (overlaps(scale0, x0) && scale0->data != x0->data) || (overlaps(scale1, x1) && scale1->data != x1->data)) {
+        return false;
+    }
+
+    const int nrows0 = (int) ggml_nrows(x0);
+    const int nrows1 = (int) ggml_nrows(x1);
+    const int n4     = (int) ncols / 4;
+    const int block_size = n4 <= 32 ? 32 : n4 <= 128 ? 128 : n4 <= 256 ? 256 : n4 <= 512 ? 512 : 1024;
+    const ggml_cuda_kernel_launch_params launch_params(dim3(nrows0 + nrows1, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            (const float *) x0->data, (float *) scale0->data, (int64_t) (x0->nb[1] / sizeof(float)), nrows0,
+            ggml_get_op_params_f32(scale0, 0),
+            (const float *) x1->data, (float *) scale1->data, (int64_t) (x1->nb[1] / sizeof(float)),
+            ggml_get_op_params_f32(scale1, 0), (int) ncols, eps0);
+    };
+    switch (block_size) {
+        case 32:  launch(rms_norm_scale_pair_f32<32>);   break;
+        case 128: launch(rms_norm_scale_pair_f32<128>);  break;
+        case 256: launch(rms_norm_scale_pair_f32<256>);  break;
+        case 512: launch(rms_norm_scale_pair_f32<512>);  break;
+        default:  launch(rms_norm_scale_pair_f32<1024>); break;
+    }
+    return true;
+}

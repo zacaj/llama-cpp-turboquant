@@ -5778,6 +5778,26 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
+        // another RMS_NORM -> SCALE right after (over a view): both in one launch, e.g. the gated delta net q and k
+        for (const bool has_view : { true, false }) {
+            const int j = i + 2 + has_view;
+            if (j + 2 > cgraph->n_nodes) {
+                continue;
+            }
+            ggml_tensor * view = cgraph->nodes[i + 2];
+            ggml_tensor * rms1 = cgraph->nodes[j];
+            ggml_tensor * sc1  = cgraph->nodes[j + 1];
+            if ((has_view && view->op != GGML_OP_VIEW) || rms1->op != GGML_OP_RMS_NORM || sc1->op != GGML_OP_SCALE ||
+                    sc1->src[0] != rms1 || (has_view && rms1->src[0] != view) || rms1->src[0] == cgraph->nodes[i + 1] ||
+                    rms1->src[0] == node) {
+                continue;
+            }
+            // the view reads a tensor from before these nodes, so check the norms' single use directly
+            if (ggml_node_has_n_uses(cgraph, i, 1) && ggml_node_has_n_uses(cgraph, j, 1) &&
+                    ggml_cuda_op_rms_norm_scale_pair(*cuda_ctx, node, cgraph->nodes[i + 1], rms1, sc1)) {
+                return j + 1 - i;
+            }
+        }
         ggml_cuda_op_rms_norm_scale_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
