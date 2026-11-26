@@ -2292,8 +2292,9 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_dsv4_hc_post(params, tensor);
             } break;
         case GGML_OP_MOE_CACHE_LOOKUP:
+        case GGML_OP_MOE_CACHE_MERGE:
             {
-                GGML_ABORT("MOE_CACHE_LOOKUP is device only");
+                GGML_ABORT("the MoE cache ops are device only");
             }
         case GGML_OP_TOP_K_MASK:
             {
@@ -2476,6 +2477,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = 1;
             } break;
         case GGML_OP_MOE_CACHE_LOOKUP:
+        case GGML_OP_MOE_CACHE_MERGE:
             {
                 n_tasks = 1;
             } break;
