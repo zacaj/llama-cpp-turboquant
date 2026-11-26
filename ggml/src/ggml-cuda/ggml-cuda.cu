@@ -6079,6 +6079,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_set_device(cuda_ctx->device);
+
+        // a VIEW of a leaf (e.g. the expert weights in the MoE cache) between the gate and up MUL_MAT_IDs hides the
+        // MUL_MAT_ID, MUL_MAT_ID, GLU pattern: it depends on no node, so move it before the first MUL_MAT_ID
+        for (int i = 1; i + 1 < cgraph->n_nodes; ++i) {
+            ggml_tensor * view = cgraph->nodes[i];
+            if (view->op == GGML_OP_VIEW && view->src[0] && view->src[0]->op == GGML_OP_NONE &&
+                    cgraph->nodes[i - 1]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID &&
+                    cgraph->nodes[i + 1]->src[0] == view) {
+                std::swap(cgraph->nodes[i - 1], cgraph->nodes[i]);
+            }
+        }
+
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
                 continue;
