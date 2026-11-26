@@ -9800,14 +9800,15 @@ struct test_mul_mat_post_op : public test_case {
     const bool with_bias;
     const bool with_mul;
     const bool swap_operands; // ADD(bias, x) and MUL(vec, act) instead of ADD(x, bias) and MUL(act, vec)
+    const bool with_scale;    // SCALE(s, b) before the activation
 
     test_mul_mat_post_op(ggml_type type, ggml_unary_op act, int64_t m, int64_t n, int64_t k,
-                         bool with_reshape, bool with_bias, bool with_mul, bool swap_operands)
+                         bool with_reshape, bool with_bias, bool with_mul, bool swap_operands, bool with_scale = false)
         : type(type), act(act), m(m), n(n), k(k), with_reshape(with_reshape), with_bias(with_bias), with_mul(with_mul),
-          swap_operands(swap_operands) {}
+          swap_operands(swap_operands), with_scale(with_scale) {}
 
     std::string vars() override {
-        return VARS_TO_STR9(type, act, m, n, k, with_reshape, with_bias, with_mul, swap_operands);
+        return VARS_TO_STR10(type, act, m, n, k, with_reshape, with_bias, with_mul, swap_operands, with_scale);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9831,6 +9832,9 @@ struct test_mul_mat_post_op : public test_case {
             ggml_tensor * bias = with_reshape ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n)
                                               : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
             out = swap_operands ? ggml_add(ctx, bias, out) : ggml_add(ctx, out, bias);
+        }
+        if (with_scale) {
+            out = ggml_scale_bias(ctx, out, 0.25f, 0.5f);
         }
         out = ggml_unary(ctx, out, act);
         if (with_mul) {
@@ -15911,8 +15915,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                 if (swap_operands && ((!with_bias && !with_mul) || m_batch != 1)) {
                                     continue;
                                 }
-                                test_cases.emplace_back(new test_mul_mat_post_op(type, act, m_batch, 48, 256,
-                                    with_reshape, with_bias, with_mul, swap_operands));
+                                for (bool with_scale : {false, true}) {
+                                    test_cases.emplace_back(new test_mul_mat_post_op(type, act, m_batch, 48, 256,
+                                        with_reshape, with_bias, with_mul, swap_operands, with_scale));
+                                }
                             }
                         }
                     }

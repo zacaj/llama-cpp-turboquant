@@ -439,6 +439,9 @@ static __global__ void mul_mat_vec_f(
         if (fusion.post_bias) {
             value += static_cast<const float *>(fusion.post_bias)[row];
         }
+        if (fusion.has_post_scale) {
+            value = value*fusion.post_scale + fusion.post_scale_bias;
+        }
         switch (fusion.post_op) {
             case GGML_UNARY_OP_SILU:     value = ggml_cuda_op_silu_single(value);     break;
             case GGML_UNARY_OP_SIGMOID:  value = ggml_cuda_op_sigmoid_single(value);  break;
@@ -775,6 +778,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         if (fusion->post_op != GGML_UNARY_OP_COUNT) {
             GGML_ASSERT(!ids && !fusion->gate);
             fusion_local.post_op = fusion->post_op;
+        }
+        if (fusion->has_post_scale) {
+            GGML_ASSERT(fusion->post_op != GGML_UNARY_OP_COUNT);
+            fusion_local.has_post_scale  = true;
+            fusion_local.post_scale      = fusion->post_scale;
+            fusion_local.post_scale_bias = fusion->post_scale_bias;
         }
         if (fusion->post_bias) {
             GGML_ASSERT(fusion->post_op != GGML_UNARY_OP_COUNT);

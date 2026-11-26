@@ -1136,12 +1136,17 @@ static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int
     return 0;
 }
 
-// MUL_MAT -> [VIEW/RESHAPE] -> [ADD(row vector)] -> UNARY(SILU|SIGMOID|SOFTPLUS) -> [MUL(row vector)] on MMVF: the
-// epilogue adds the bias, applies the activation and the multiply (fusion.post_bias/post_op/post_mul), e.g. the gated
-// delta net softplus(alpha + dt_bias) * ssm_a and sigmoid(beta). The row vectors broadcast over the columns (tokens).
+static bool ggml_cuda_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
+                               std::initializer_list<enum ggml_unary_op> unary_ops);
+
+// MUL_MAT -> [VIEW/RESHAPE] -> [ADD(row vector)] -> [SCALE] -> UNARY(SILU|SIGMOID|SOFTPLUS) -> [MUL(row vector)] on
+// MMVF: the epilogue adds the bias, scales, applies the activation and the multiply (fusion.post_bias/post_scale/
+// post_op/post_mul), e.g. the gated delta net softplus(alpha + dt_bias) * ssm_a and sigmoid(beta), and the
+// hyper-connection silu(down(x) / hc). The row vectors broadcast over the columns (tokens).
 // Returns the number of fused nodes (0: none).
 static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int node_idx, const ggml_tensor ** bias,
-                                                 const ggml_tensor ** post_mul, ggml_unary_op * post_op) {
+                                                 const ggml_tensor ** post_mul, ggml_unary_op * post_op,
+                                                 const ggml_tensor ** post_scale) {
     const ggml_tensor * mm = cgraph->nodes[node_idx];
     if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
         return 0;
@@ -1175,67 +1180,83 @@ static int ggml_cuda_match_mul_mat_vec_f_post_op(const ggml_cgraph * cgraph, int
     // longest match first
     for (const bool has_mul : { true, false }) {
         for (const bool has_add : { true, false }) {
-            for (const bool has_view : { true, false }) {
-                const int n_ops = 2 + has_view + has_add + has_mul;
-                if (node_idx + n_ops > cgraph->n_nodes) {
-                    continue;
-                }
-                ggml_op ops[5];
-                int     n         = 0;
-                ops[n++]          = GGML_OP_MUL_MAT;
-                const ggml_tensor * prev = mm;
-                const ggml_tensor * b    = nullptr;
-                const ggml_tensor * m    = nullptr;
-                bool ok = true;
-
-                if (has_view) {
-                    const ggml_tensor * view = cgraph->nodes[node_idx + n];
-                    ok = (view->op == GGML_OP_VIEW || view->op == GGML_OP_RESHAPE) && view->src[0] == mm &&
-                         view->view_src == mm && view->view_offs == 0 && is_like_mm(view);
-                    ops[n++] = view->op;
-                    prev     = view;
-                }
-                if (ok && has_add) {
-                    const ggml_tensor * add = cgraph->nodes[node_idx + n];
-                    b  = add->op == GGML_OP_ADD ? other_src(add, prev) : nullptr;
-                    ok = b != nullptr && b != prev && is_like_mm(add) && is_row_vec(b, add);
-                    ops[n++] = GGML_OP_ADD;
-                    prev     = add;
-                }
-                if (!ok) {
-                    continue;
-                }
-                const ggml_tensor * unary = cgraph->nodes[node_idx + n];
-                if (unary->op != GGML_OP_UNARY || unary->src[0] != prev || !is_like_mm(unary)) {
-                    continue;
-                }
-                const ggml_unary_op uop = ggml_get_unary_op(unary);
-                if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SOFTPLUS) {
-                    continue;
-                }
-                ops[n++] = GGML_OP_UNARY;
-                prev     = unary;
-                if (has_mul) {
-                    const ggml_tensor * mul = cgraph->nodes[node_idx + n];
-                    m = mul->op == GGML_OP_MUL ? other_src(mul, prev) : nullptr;
-                    if (m == nullptr || m == prev || !is_like_mm(mul) || !is_row_vec(m, mul)) {
+            for (const bool has_scale : { true, false }) {
+                for (const bool has_view : { true, false }) {
+                    const int n_ops = 2 + has_view + has_add + has_scale + has_mul;
+                    if (node_idx + n_ops > cgraph->n_nodes) {
                         continue;
                     }
-                    ops[n++] = GGML_OP_MUL;
-                }
+                    ggml_op ops[6];
+                    int     n         = 0;
+                    ops[n++]          = GGML_OP_MUL_MAT;
+                    const ggml_tensor * prev = mm;
+                    const ggml_tensor * b    = nullptr;
+                    const ggml_tensor * m    = nullptr;
+                    bool ok = true;
 
-                const int out_nodes[] = { node_idx + n_ops - 1 };
-                if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, out_nodes, 1) ||
-                        !ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, n_ops, out_nodes, 1)) {
-                    continue;
+                    if (has_view) {
+                        const ggml_tensor * view = cgraph->nodes[node_idx + n];
+                        ok = (view->op == GGML_OP_VIEW || view->op == GGML_OP_RESHAPE) && view->src[0] == mm &&
+                             view->view_src == mm && view->view_offs == 0 && is_like_mm(view);
+                        ops[n++] = view->op;
+                        prev     = view;
+                    }
+                    if (ok && has_add) {
+                        const ggml_tensor * add = cgraph->nodes[node_idx + n];
+                        b  = add->op == GGML_OP_ADD ? other_src(add, prev) : nullptr;
+                        ok = b != nullptr && b != prev && is_like_mm(add) && is_row_vec(b, add);
+                        ops[n++] = GGML_OP_ADD;
+                        prev     = add;
+                    }
+                    const ggml_tensor * sc = nullptr;
+                    if (ok && has_scale) {
+                        sc = cgraph->nodes[node_idx + n];
+                        ok = sc->op == GGML_OP_SCALE && sc->src[0] == prev && is_like_mm(sc) &&
+                             // leave the hyper-connection weights to the fused DSV4_HC_POST
+                             !(node_idx + n + 3 < cgraph->n_nodes &&
+                               cgraph->nodes[node_idx + n + 3]->op == GGML_OP_DSV4_HC_POST &&
+                               ggml_cuda_can_fuse(cgraph, node_idx + n,
+                                   { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST },
+                                   { GGML_UNARY_OP_SIGMOID }));
+                        ops[n++] = GGML_OP_SCALE;
+                        prev     = sc;
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    const ggml_tensor * unary = cgraph->nodes[node_idx + n];
+                    if (unary->op != GGML_OP_UNARY || unary->src[0] != prev || !is_like_mm(unary)) {
+                        continue;
+                    }
+                    const ggml_unary_op uop = ggml_get_unary_op(unary);
+                    if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SOFTPLUS) {
+                        continue;
+                    }
+                    ops[n++] = GGML_OP_UNARY;
+                    prev     = unary;
+                    if (has_mul) {
+                        const ggml_tensor * mul = cgraph->nodes[node_idx + n];
+                        m = mul->op == GGML_OP_MUL ? other_src(mul, prev) : nullptr;
+                        if (m == nullptr || m == prev || !is_like_mm(mul) || !is_row_vec(m, mul)) {
+                            continue;
+                        }
+                        ops[n++] = GGML_OP_MUL;
+                    }
+
+                    const int out_nodes[] = { node_idx + n_ops - 1 };
+                    if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, out_nodes, 1) ||
+                            !ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, n_ops, out_nodes, 1)) {
+                        continue;
+                    }
+                    if (!ggml_cuda_should_fuse_mul_mat_vec_f(mm, nullptr, true)) {
+                        return 0;
+                    }
+                    *bias       = b;
+                    *post_mul   = m;
+                    *post_op    = uop;
+                    *post_scale = sc;
+                    return n_ops;
                 }
-                if (!ggml_cuda_should_fuse_mul_mat_vec_f(mm, nullptr, true)) {
-                    return 0;
-                }
-                *bias     = b;
-                *post_mul = m;
-                *post_op  = uop;
-                return n_ops;
             }
         }
     }
@@ -2625,7 +2646,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const ggml_tensor * bias     = nullptr;
         const ggml_tensor * post_mul = nullptr;
         ggml_unary_op       post_op  = GGML_UNARY_OP_COUNT;
-        const int n_post = ggml_cuda_match_mul_mat_vec_f_post_op(cgraph, i, &bias, &post_mul, &post_op);
+        const ggml_tensor * post_scale = nullptr;
+        const int n_post = ggml_cuda_match_mul_mat_vec_f_post_op(cgraph, i, &bias, &post_mul, &post_op, &post_scale);
         if (n_post) {
             const ggml_tensor * mm   = cgraph->nodes[i];
             const ggml_tensor * last = cgraph->nodes[i + n_post - 1];
@@ -2649,6 +2671,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.post_mul = &mul_flat;
             }
             fusion_data.post_op = post_op;
+            if (post_scale) {
+                fusion_data.has_post_scale = true;
+                memcpy(&fusion_data.post_scale,      (const float *) post_scale->op_params + 0, sizeof(float));
+                memcpy(&fusion_data.post_scale_bias, (const float *) post_scale->op_params + 1, sizeof(float));
+            }
 
             ggml_cuda_mul_mat_vec_f(*cuda_ctx, mm->src[0], mm->src[1], nullptr, &dst_flat, &fusion_data);
             return n_post - 1;

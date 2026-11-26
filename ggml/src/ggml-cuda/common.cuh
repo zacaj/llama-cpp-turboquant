@@ -1670,6 +1670,10 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_unary_op post_op = GGML_UNARY_OP_COUNT;
     const ggml_tensor * post_bias = nullptr;
     const ggml_tensor * post_mul = nullptr;
+    // MMVF only, with post_op: value = value*post_scale + post_scale_bias after post_bias, before post_op (a GGML_OP_SCALE)
+    bool  has_post_scale  = false;
+    float post_scale      = 1.0f;
+    float post_scale_bias = 0.0f;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1688,6 +1692,9 @@ struct ggml_cuda_mm_fusion_args_device {
     ggml_unary_op post_op = GGML_UNARY_OP_COUNT;
     const void * post_bias = nullptr;
     const void * post_mul = nullptr;
+    bool  has_post_scale  = false;
+    float post_scale      = 1.0f;
+    float post_scale_bias = 0.0f;
 };
 
 struct ggml_cuda_kernel_launch_params {
