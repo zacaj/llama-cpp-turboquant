@@ -331,3 +331,138 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             gate_in, gate_out);
 }
+
+// a gated DSV4_HC_POST without comb, then RMS_NORM -> MUL of its output (the next hyper-connection mix's norm), one block
+// per token over all hc streams: the block reads all of its token's inputs before it writes, so the outputs may alias the
+// inputs of the same token. The hc_post values and the norm are computed exactly as dsv4_hc_post_f32 and the vectorized
+// rms_norm_f32 (one float4 per thread, same block size and reduction) do.
+template <int block_size, int hc>
+static __global__ void dsv4_hc_post_rms_norm_mul_f32(
+        const float * x, const float * residual, const float * post, const float * w, float * out, float * dst,
+        const int ncols, const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1,
+        const int64_t sw1, const int64_t so1, const int64_t so2, const int64_t sd1, const int64_t sd2,
+        const float gate_in, const float gate_out, const float eps) {
+    ggml_cuda_pdl_lc();
+    __shared__ float s_sum[32];
+
+    const int64_t t      = blockIdx.x;
+    const int     i      = threadIdx.x;
+    const int     ncols4 = ncols / 4;
+
+    ggml_cuda_pdl_sync();
+
+    float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 rv[hc];
+    float  p[hc];
+#pragma unroll
+    for (int s = 0; s < hc; ++s) {
+        rv[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < ncols4) {
+            rv[s] = ((const float4 *) (residual + s*sr1 + t*sr2))[i];
+        }
+        const float ps = post[s*sp0 + t*sp1];
+        p[s] = gate_out * (1.0f / (1.0f + expf(-(gate_in * ps))));
+    }
+    if (i < ncols4) {
+        xv = ((const float4 *) (x + t*sx1))[i];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int s = 0; s < hc; ++s) {
+        float4 o   = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float  tmp = 0.0f;
+        if (i < ncols4) {
+            o.x = xv.x * p[s]; o.x += rv[s].x;
+            o.y = xv.y * p[s]; o.y += rv[s].y;
+            o.z = xv.z * p[s]; o.z += rv[s].z;
+            o.w = xv.w * p[s]; o.w += rv[s].w;
+            ((float4 *) (out + s*so1 + t*so2))[i] = o;
+            tmp += o.x*o.x + o.y*o.y + o.z*o.z + o.w*o.w;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        if (i < ncols4) {
+            const float4 m = ((const float4 *) (w + s*sw1))[i];
+            float4 r = make_float4(scale*o.x, scale*o.y, scale*o.z, scale*o.w);
+            r.x *= m.x;
+            r.y *= m.y;
+            r.z *= m.z;
+            r.w *= m.w;
+            ((float4 *) (dst + s*sd1 + t*sd2))[i] = r;
+        }
+        __syncthreads(); // s_sum is reused by the next stream
+    }
+}
+
+bool ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * hc_post,
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, ggml_tensor * rms_norm, ggml_tensor * mul) {
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+    const ggml_tensor * post     = gate_scale_in->src[0];
+    const ggml_tensor * rms_src  = rms_norm->src[0];
+    const ggml_tensor * w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[1] == rms_norm ? mul->src[0] : nullptr;
+    if (w == nullptr || hc_post->src[3] != nullptr) {
+        return false;
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ x, residual, post, hc_post, rms_norm, mul, w }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || ((uintptr_t) t->data) % 16 != 0) {
+            return false;
+        }
+    }
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = residual->ne[1];
+    const int64_t n_tokens = x->ne[1];
+    if (hc != 4 || n_embd % 4 != 0 || n_embd / 4 > 1024 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            !ggml_are_same_shape(hc_post, residual) || !ggml_is_contiguous(hc_post) || !ggml_is_contiguous(mul) ||
+            rms_src->data != hc_post->data || ggml_nelements(rms_src) != ggml_nelements(hc_post) ||
+            rms_src->ne[0] != n_embd || !ggml_is_contiguous(rms_src) || !ggml_are_same_shape(mul, rms_norm) ||
+            w->ne[0] != n_embd || w->ne[1] != hc || w->ne[2] != 1 || w->ne[3] != 1 || post->ne[0] != hc) {
+        return false;
+    }
+    const auto f4 = [](size_t nb) { return (nb / sizeof(float)) % 4 == 0; };
+    if (!f4(x->nb[1]) || !f4(residual->nb[1]) || !f4(residual->nb[2]) || !f4(w->nb[1])) {
+        return false;
+    }
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    // the two outputs and the weights are disjoint; with several tokens (blocks), the outputs must not overlap another
+    // token's inputs: allow only the hc_post output in place on the residual
+    if (overlaps(hc_post, mul) || overlaps(hc_post, w) || overlaps(mul, w)) {
+        return false;
+    }
+    if (n_tokens > 1 && (overlaps(hc_post, x) || overlaps(hc_post, post) || overlaps(mul, x) || overlaps(mul, post) ||
+            overlaps(mul, residual) ||
+            (overlaps(hc_post, residual) && (hc_post->data != residual->data || hc_post->nb[2] != residual->nb[2])))) {
+        return false;
+    }
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const int n4 = n_embd / 4;
+    const int block_size = n4 <= 32 ? 32 : n4 <= 128 ? 128 : n4 <= 256 ? 256 : n4 <= 512 ? 512 : 1024;
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_tokens, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+
+    auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) w->data,
+            (float *) hc_post->data, (float *) mul->data, (int) n_embd,
+            (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (residual->nb[1] / sizeof(float)),
+            (int64_t) (residual->nb[2] / sizeof(float)), (int64_t) (post->nb[0] / sizeof(float)),
+            (int64_t) (post->nb[1] / sizeof(float)), (int64_t) (w->nb[1] / sizeof(float)),
+            (int64_t) n_embd, (int64_t) (n_embd * hc), (int64_t) n_embd, (int64_t) (n_embd * hc),
+            ggml_get_op_params_f32(gate_scale_in, 0), ggml_get_op_params_f32(gate_scale_out, 0), eps);
+    };
+    switch (block_size) {
+        case 32:   launch(dsv4_hc_post_rms_norm_mul_f32<32,   4>); break;
+        case 128:  launch(dsv4_hc_post_rms_norm_mul_f32<128,  4>); break;
+        case 256:  launch(dsv4_hc_post_rms_norm_mul_f32<256,  4>); break;
+        case 512:  launch(dsv4_hc_post_rms_norm_mul_f32<512,  4>); break;
+        default:   launch(dsv4_hc_post_rms_norm_mul_f32<1024, 4>); break;
+    }
+    return true;
+}
