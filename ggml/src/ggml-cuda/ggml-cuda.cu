@@ -5879,6 +5879,36 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // CONT(view with contiguous rows) -> UNARY -> MUL: the unary reads the view in place (the attention output gate,
+    // a strided view of the q projection)
+    if (node->op == GGML_OP_CONT && i + 2 < cgraph->n_nodes && ggml_node_has_n_uses(cgraph, i, 1) &&
+            node->src[0]->nb[0] == ggml_element_size(node->src[0]) && node->src[0]->ne[2] == 1 &&
+            node->src[0]->ne[3] == 1 && ggml_is_contiguous(node)) {
+        ggml_tensor * un  = cgraph->nodes[i + 1];
+        ggml_tensor * mul = cgraph->nodes[i + 2];
+        if (un->op == GGML_OP_UNARY && un->src[0] == node && ggml_node_has_n_uses(cgraph, i + 1, 1) &&
+                (ggml_get_unary_op(un) == GGML_UNARY_OP_SILU || ggml_get_unary_op(un) == GGML_UNARY_OP_SIGMOID ||
+                 ggml_get_unary_op(un) == GGML_UNARY_OP_SOFTPLUS) &&
+                mul->op == GGML_OP_MUL && (mul->src[0] == un || mul->src[1] == un) && mul->src[0] != mul->src[1]) {
+            const ggml_tensor * other = mul->src[0] == un ? mul->src[1] : mul->src[0];
+            if (node->type == un->type && un->type == mul->type && other->type == mul->type &&
+                    ggml_is_contiguous(other) && ggml_is_contiguous(mul) && ggml_are_same_shape(other, mul) &&
+                    ggml_are_same_shape(un, mul) &&
+                    (mul->type == GGML_TYPE_F32 || mul->type == GGML_TYPE_F16 || mul->type == GGML_TYPE_BF16)) {
+                // the output may reuse the memory of the view's (otherwise dead) source: the elements would race
+                const ggml_tensor * v = node->src[0];
+                const char * v0 = (const char *) v->data;
+                const char * v1 = v0 + (v->ne[1] - 1)*v->nb[1] + v->ne[0]*v->nb[0];
+                const char * d0 = (const char *) mul->data;
+                const char * d1 = d0 + ggml_nbytes(mul);
+                if (!(d0 < v1 && v0 < d1)) {
+                    ggml_cuda_op_unary_mul(*cuda_ctx, un, mul, node->src[0]);
+                    return 2;
+                }
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
