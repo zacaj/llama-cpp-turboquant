@@ -793,6 +793,12 @@ static __global__ void mul_mat_vec_q(
     const float * gate_out = nullptr;
     ggml_glu_op active_glu;
     float glu_limit = 0.0f;
+    // single column only, so the multi-column fused instances don't carry them
+    constexpr bool has_out = has_fusion && ncols_dst == 1;
+    [[maybe_unused]] bool use_out_mul = false;
+    [[maybe_unused]] bool use_out_add = false;
+    [[maybe_unused]] float out_muls = 1.0f;
+    [[maybe_unused]] float out_adds = 0.0f;
 
     if constexpr (has_fusion) {
         use_gate      = has_gate && fusion.gate != nullptr;
@@ -806,6 +812,10 @@ static __global__ void mul_mat_vec_q(
         gate_out      = (const float *) fusion.gate_out;
         active_glu    = fusion.glu_op;
         glu_limit     = fusion.glu_limit;
+        if constexpr (has_out) {
+            use_out_mul = fusion.out_mul != nullptr;
+            use_out_add = fusion.out_add != nullptr;
+        }
         if constexpr (type == GGML_TYPE_NVFP4) {
             use_scale      = fusion.x_scale    != nullptr;
             use_gate_scale = fusion.gate_scale != nullptr && use_gate;
@@ -832,6 +842,15 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     gate_outs[j] = gate_out[j * stride_col_dst + threadIdx.x];
+                }
+            }
+            if constexpr (has_out) {
+                if (use_out_mul) {
+                    out_muls = *fusion.out_mul;
+                }
+                if (use_out_add) {
+                    out_adds = fusion.out_add[sample_dst * stride_sample_dst + channel_dst * stride_channel_dst + row0 +
+                                              threadIdx.x];
                 }
             }
             if (use_bias) {
@@ -995,6 +1014,15 @@ static __global__ void mul_mat_vec_q(
                             default:
                                 result = result * gate_value;
                                 break;
+                        }
+                    }
+                    if constexpr (has_out) {
+                        // the separate MUL rounds the product before the ADD
+                        if (use_out_mul) {
+                            result = __fmul_rn(result, out_muls);
+                        }
+                        if (use_out_add) {
+                            result = out_adds + result;
                         }
                     }
                 }
@@ -1193,7 +1221,8 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.gate_out != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.gate_out != nullptr ||
+                            fusion.out_mul != nullptr || fusion.out_add != nullptr;
     // more than one column: only fusions without per-row biases (the host checks it)
     if (has_fusion) {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1706,6 +1735,15 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(ggml_is_contiguous(fusion->gate_scale));
             GGML_ASSERT(ggml_nelements(fusion->gate_scale) == (ids ? src0->ne[2] : 1));
             fusion_local.gate_scale = fusion->gate_scale->data;
+        }
+        if (fusion->out_mul || fusion->out_add) {
+            GGML_ASSERT(!ids && dst->ne[1] == 1 && !fusion->gate && !fusion->shared_up);
+            fusion_local.out_mul = fusion->out_mul;
+        }
+        if (fusion->out_add) {
+            GGML_ASSERT(fusion->out_add->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_are_same_shape(fusion->out_add, dst) && ggml_are_same_stride(fusion->out_add, dst));
+            fusion_local.out_add = (const float *) fusion->out_add->data;
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
