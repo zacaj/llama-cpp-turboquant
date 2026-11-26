@@ -127,8 +127,8 @@ __global__ void __launch_bounds__(kNT, 1) tqp_pass_kernel(Pass P) {
                 int st = kSPT*tid + ma;
 #pragma unroll
                 for (int off = 1; off < PC; off <<= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, mv, off);
-                    const int   os = __shfl_xor_sync(0xffffffffu, st, off);
+                    const float ov = ggml_cuda_shfl_xor(mv, off);
+                    const int   os = ggml_cuda_shfl_xor(st, off);
                     if (ov < mv || (ov == mv && os < st)) { mv = ov; st = os; }
                 }
                 if ((tid & (PC - 1)) == 0) {
@@ -141,7 +141,11 @@ __global__ void __launch_bounds__(kNT, 1) tqp_pass_kernel(Pass P) {
             const float * mrow = &mbuf[par][(kSPT*tid) & (G - 1)];
             // keep the 64 hashed table addresses from being cached across steps (they would spill)
             uint32_t x0s = x0;
+#if defined(GGML_USE_HIP)
+            asm volatile("" : "+v"(x0s)); // per-thread value: VGPR ("r" is an SGPR on AMDGPU)
+#else
             asm volatile("" : "+r"(x0s));
+#endif
 #pragma unroll
             for (int j = 0; j < kSPT; ++j) {
                 D[j] = mrow[j] + tab[par][(x0s + (uint32_t) j*0x9e3779b1u) >> 21];
@@ -157,8 +161,8 @@ __global__ void __launch_bounds__(kNT, 1) tqp_pass_kernel(Pass P) {
         }
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int   oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const float ov = ggml_cuda_shfl_xor(bv, off);
+            const int   oi = ggml_cuda_shfl_xor(bi, off);
             if (ov < bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
         }
         if ((tid & 31) == 0) { redv[tid >> 5] = bv; redi[tid >> 5] = bi; }
