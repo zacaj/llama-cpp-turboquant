@@ -957,7 +957,7 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
-// whether the vector kernel reads only the finite mask entries (ggml_flash_attn_ext_set_n_kv_max) of a single query
+// whether the vector kernel reads only the finite mask entries (ggml_flash_attn_ext_set_n_kv_max), one list per query
 bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst);
 
 template<int D, int ncols1, int ncols2> // D == head size

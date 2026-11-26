@@ -175,8 +175,9 @@ bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst) {
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
-    // one index list per query: worth it once the gather skips most of the cache
-    return Q->ne[1] == 1 && mask != nullptr && n_kv_max > 0 && dst->src[5] == nullptr && dst->src[6] == nullptr &&
+    // one index list per query (a speculative verify batch reads each query's cells separately):
+    // worth it once the gather skips most of the cache
+    return Q->ne[1] <= 16 && mask != nullptr && n_kv_max > 0 && dst->src[5] == nullptr && dst->src[6] == nullptr &&
         max_bias == 0.0f && logit_softcap == 0.0f && mask->ne[0] == K->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, 2LL*n_kv_max);
 #endif // GGML_USE_MUSA
@@ -797,7 +798,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // without the sparse MMA kernel, a single query reads only the finite mask entries in the vector kernel
+    // without the sparse MMA kernel, small batches read only the finite mask entries in the vector kernel
     if (can_use_vector_kernel && ggml_cuda_flash_attn_ext_vec_shall_use_sparse(dst)) {
         return BEST_FATTN_KERNEL_VEC;
     }
