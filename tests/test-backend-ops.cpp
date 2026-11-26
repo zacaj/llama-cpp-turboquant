@@ -15885,7 +15885,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // matvec + activation + multiply (gated delta net output gate): fused single token, plus a batch that must take
     // the unfused path
     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ2_S}) {
-        for (ggml_unary_op act : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_GELU}) {
+        for (ggml_unary_op act : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_GELU, GGML_UNARY_OP_SIGMOID}) {
             for (int64_t m_batch : {1, 4}) {
                 for (int view_kind : {0, 1, 2}) {
                     for (bool act_first : {false, true}) {

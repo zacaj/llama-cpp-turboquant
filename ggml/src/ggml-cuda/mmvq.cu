@@ -989,6 +989,9 @@ static __global__ void mul_mat_vec_q(
                             case GGML_GLU_OP_SWIGLU_CLAMP:
                                 result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
                                 break;
+                            case GGML_CUDA_GLU_OP_SIGMOID:
+                                result *= ggml_cuda_op_sigmoid_single(gate_value);
+                                break;
                             default:
                                 result = result * gate_value;
                                 break;
