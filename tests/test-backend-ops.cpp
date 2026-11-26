@@ -9931,6 +9931,43 @@ struct test_concat_state_update : public test_case {
     }
 };
 
+// CONT(strided view) -> UNARY -> MUL: the attention output gate read in place from the q projection, fused
+struct test_cont_unary_mul : public test_case {
+    const ggml_unary_op op;
+    const ggml_type type;
+    const int64_t n;      // head size
+    const int64_t heads;
+    const bool swap;      // unary result is the first MUL operand
+
+    test_cont_unary_mul(ggml_unary_op op, ggml_type type, int64_t n, int64_t heads, bool swap)
+        : op(op), type(type), n(n), heads(heads), swap(swap) {}
+
+    std::string vars() override { return VARS_TO_STR5(op, type, n, heads, swap); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONT_UNARY_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return type == GGML_TYPE_F32 ? 1e-7 : 5e-5;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // per head: [q | gate]
+        ggml_tensor * qg    = ggml_new_tensor_2d(ctx, type, 2*n, heads);
+        ggml_tensor * gate  = ggml_view_2d(ctx, qg, n, heads, qg->nb[1], n*ggml_element_size(qg));
+        ggml_tensor * gc    = ggml_cont_1d(ctx, gate, n*heads);
+        ggml_tensor * act   = ggml_unary(ctx, gc, op);
+        ggml_tensor * other = ggml_new_tensor_1d(ctx, type, n*heads);
+        ggml_tensor * out   = swap ? ggml_mul(ctx, act, other) : ggml_mul(ctx, other, act);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GET_ROWS of n rows -> RESHAPE -> CONT(row) + rows in some order -> SCALE: the mean of gathered rows, fused
 struct test_get_rows_pool : public test_case {
     const ggml_type type;
@@ -16114,6 +16151,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool dst_view : {false, true}) {
             test_cases.emplace_back(new test_concat_state_update(3, 10240, t, dst_view));
             test_cases.emplace_back(new test_concat_state_update(9, 100, t, dst_view));
+        }
+    }
+    for (ggml_unary_op op : { GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SILU }) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            for (bool swap : { false, true }) {
+                test_cases.emplace_back(new test_cont_unary_mul(op, type, 256, 24, swap));
+                test_cases.emplace_back(new test_cont_unary_mul(op, type, 100, 3, swap));
+            }
         }
     }
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
