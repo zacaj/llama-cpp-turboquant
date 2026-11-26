@@ -484,7 +484,10 @@ def device_room(log):
     m = re.search(r"(\S+) MoE cache size =", log)
     if host == 0 or not m:
         sys.exit("no MoE cache: the experts must be in host memory (-cmoe, -ncmoe or -ot)")
-    free = {d: int(x) for d, x in re.findall(r"using device (\S+) \(.*- (\d+) MiB free", log)}
+    # the first reading per device: a draft model (-md) logs another one after the target has loaded
+    free = {}
+    for d, x in re.findall(r"using device (\S+) \(.*- (\d+) MiB free", log):
+        free.setdefault(d, int(x))
     used = sum(float(x) for d, x in re.findall(r"(\S+) +(?:model|KV|RS|compute|output) +buffer size =\s+([0-9.]+) MiB", log) if d == m.group(1))
     if m.group(1) not in free:
         sys.exit(f"the free memory of {m.group(1)} is not in the log, pass --max-mib")
