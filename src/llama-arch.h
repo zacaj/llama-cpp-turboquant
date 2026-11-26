@@ -911,6 +911,13 @@ enum llm_tensor {
     LLM_TENSOR_NEXTN_HC_HEAD_NORM, // qwen4exp: the MTP block's own hyper-connection mixer
     LLM_TENSOR_NEXTN_HC_HEAD_DOWN,
     LLM_TENSOR_NEXTN_HC_HEAD_UP,
+    // qwen4exp draft-only exports from other converters: fc_embedding/fc_hidden kept
+    // unfused, and the head mixer under nextn.hc_* instead of nextn.hc_head_*
+    LLM_TENSOR_NEXTN_FC_EMBD,
+    LLM_TENSOR_NEXTN_FC_HIDDEN,
+    LLM_TENSOR_NEXTN_HC_NORM,
+    LLM_TENSOR_NEXTN_HC_DOWN,
+    LLM_TENSOR_NEXTN_HC_UP,
     LLM_TENSOR_MASKED_EMBD_CENTROIDS,
     LLM_TENSOR_MASKED_EMBD_ORDERING,
     LLM_TENSOR_HRM_Z_L_INIT,
