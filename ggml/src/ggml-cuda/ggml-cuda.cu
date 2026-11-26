@@ -4293,6 +4293,81 @@ static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
                                std::initializer_list<enum ggml_unary_op> unary_ops);
 
+// MUL_MAT(A) -> MUL_MAT(G, one value) -> UNARY(SIGMOID) -> MUL(A, sigmoid) -> ADD(other, MUL), A on MMVQ and G on MMVF,
+// single token: G and its sigmoid run first into *gate_buf, then the MMVQ epilogue computes other + A * gate
+// (fusion.out_mul/out_add), e.g. the shared expert moe_out + down(x) * sigmoid(gate_inp(x)).
+// Returns the number of fused nodes (0: no match).
+static int ggml_cuda_match_mul_mat_vec_q_gated_add(const ggml_cgraph * cgraph, int node_idx, const ggml_tensor ** other,
+                                                   void ** gate_buf) {
+    if (node_idx + 5 > cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * a   = cgraph->nodes[node_idx];
+    const ggml_tensor * g   = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * sg  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 4];
+
+    if (a->op != GGML_OP_MUL_MAT || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) || ggml_nrows(a) != 1 ||
+            !ggml_is_quantized(a->src[0]->type)) {
+        return 0;
+    }
+    if (g->op != GGML_OP_MUL_MAT || g->type != GGML_TYPE_F32 || ggml_nelements(g) != 1) {
+        return 0;
+    }
+    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sg->src[0] != g ||
+            sg->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (mul->op != GGML_OP_MUL || !((mul->src[0] == a && mul->src[1] == sg) || (mul->src[0] == sg && mul->src[1] == a)) ||
+            mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, a)) {
+        return 0;
+    }
+    if (add->op != GGML_OP_ADD) {
+        return 0;
+    }
+    const ggml_tensor * o = add->src[0] == mul ? add->src[1] : add->src[1] == mul ? add->src[0] : nullptr;
+    if (o == nullptr || o == mul || o->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(o) || !ggml_is_contiguous(add) || !ggml_are_same_shape(o, a) ||
+            !ggml_are_same_shape(add, a)) {
+        return 0;
+    }
+
+    const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    const int out_nodes[] = { node_idx + 4 };
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, 5, ops, out_nodes, 1)) {
+        return 0;
+    }
+
+    const auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data;
+        const char * y0 = (const char *) y->data;
+        return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
+    };
+    // the ADD may run in place on other (each thread reads its row before writing it); no other overlap with an input
+    if (overlaps(add, a->src[0]) || overlaps(add, a->src[1]) || overlaps(add, g->src[0]) || overlaps(add, g->src[1]) ||
+            (overlaps(add, o) && (add->data != o->data || ggml_nbytes(add) != ggml_nbytes(o)))) {
+        return 0;
+    }
+    // the gate value lives in the sigmoid's (or G's) own buffer, which must not be one the MMVQ reads or writes
+    const ggml_tensor * buf = nullptr;
+    for (const ggml_tensor * t : { sg, g }) {
+        if (!overlaps(t, add) && !overlaps(t, o) && !overlaps(t, a->src[0]) && !overlaps(t, a->src[1])) {
+            buf = t;
+            break;
+        }
+    }
+    if (buf == nullptr) {
+        return 0;
+    }
+    if (!ggml_cuda_should_fuse_mul_mat_vec_q(a, true) || !ggml_cuda_should_fuse_mul_mat_vec_f(g, nullptr, true)) {
+        return 0;
+    }
+    *other    = o;
+    *gate_buf = buf->data;
+    return 5;
+}
+
 // MUL_MAT -> [VIEW/RESHAPE] -> [ADD(row vector)] -> [SCALE] -> UNARY(SILU|SIGMOID|SOFTPLUS) -> [MUL(row vector)] on
 // MMVF: the epilogue adds the bias, scales, applies the activation and the multiply (fusion.post_bias/post_scale/
 // post_op/post_mul), e.g. the gated delta net softplus(alpha + dt_bias) * ssm_a and sigmoid(beta), and the
@@ -5351,6 +5426,33 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    {
+        const ggml_tensor * other    = nullptr;
+        void *              gate_buf = nullptr;
+        const int n_gadd = ggml_cuda_match_mul_mat_vec_q_gated_add(cgraph, i, &other, &gate_buf);
+        if (n_gadd) {
+            const ggml_tensor * a   = cgraph->nodes[i];
+            const ggml_tensor * g   = cgraph->nodes[i + 1];
+            const ggml_tensor * add = cgraph->nodes[i + 4];
+
+            ggml_tensor g_flat = *g;
+            g_flat.data        = gate_buf;
+            ggml_cuda_mm_fusion_args_host g_fusion{};
+            g_fusion.post_op = GGML_UNARY_OP_SIGMOID;
+            ggml_cuda_mul_mat_vec_f(*cuda_ctx, g->src[0], g->src[1], nullptr, &g_flat, &g_fusion);
+
+            ggml_tensor dst_flat = *a;
+            dst_flat.data        = add->data;
+            ggml_tensor add_flat = *a;
+            add_flat.data        = other->data;
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.out_mul = (const float *) gate_buf;
+            fusion_data.out_add = &add_flat;
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, a->src[0], a->src[1], nullptr, &dst_flat, &fusion_data);
+            return n_gadd - 1;
+        }
     }
 
     {

@@ -8595,6 +8595,46 @@ struct test_mul_mat_post_op : public test_case {
     }
 };
 
+// MUL_MAT(A) -> MUL_MAT(G, one value) -> SIGMOID -> MUL -> ADD(other): the shared expert
+// moe_out + down(x) * sigmoid(gate_inp(x)), fused into the MMVQ epilogue for one token
+struct test_mul_mat_gated_add : public test_case {
+    const ggml_type type;   // A weights (quantized)
+    const ggml_type g_type; // G weights
+    const int64_t m;        // tokens
+    const int64_t n;
+    const int64_t k;
+    const bool swap;        // ADD(MUL, other)
+
+    test_mul_mat_gated_add(ggml_type type, ggml_type g_type, int64_t m, int64_t n, int64_t k, bool swap)
+        : type(type), g_type(g_type), m(m), n(n), k(k), swap(swap) {}
+
+    std::string vars() override { return VARS_TO_STR6(type, g_type, m, n, k, swap); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_GATED_ADD";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * wg    = ggml_new_tensor_2d(ctx, g_type, n, 1);
+        ggml_tensor * xg    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m);
+        ggml_tensor * other = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m);
+        ggml_tensor * a = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wg, xg));
+        ggml_tensor * mul = ggml_mul(ctx, a, g);
+        ggml_tensor * out = swap ? ggml_add(ctx, mul, other) : ggml_add(ctx, other, mul);
+        out = ggml_scale(ctx, out, 2.0f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // RMS_NORM -> MUL(weight) -> MUL_MAT(s): the fused norm can write the q8_1 input of the MMVQs that read it
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type;
@@ -13941,6 +13981,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                 view_kind, act_first, computed_other));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // shared expert gate: matvec * sigmoid(matvec) + other, fused single token, plus a batch on the unfused path
+    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (ggml_type g_type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+            for (int64_t m_batch : {1, 4}) {
+                for (bool swap : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_gated_add(type, g_type, m_batch, 512, 256, swap));
                 }
             }
         }

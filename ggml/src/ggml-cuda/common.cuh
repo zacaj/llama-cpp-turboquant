@@ -1633,6 +1633,10 @@ struct ggml_cuda_mm_fusion_args_host {
     bool  has_post_scale  = false;
     float post_scale      = 1.0f;
     float post_scale_bias = 0.0f;
+    // MMVQ only, single column: dst = result * out_mul[0] + out_add after the GLU, e.g. the shared expert
+    // moe_out + down(x) * sigmoid(gate(x)). out_mul is a device pointer to one float; out_add is laid out like dst.
+    const float * out_mul = nullptr;
+    const ggml_tensor * out_add = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1654,6 +1658,8 @@ struct ggml_cuda_mm_fusion_args_device {
     bool  has_post_scale  = false;
     float post_scale      = 1.0f;
     float post_scale_bias = 0.0f;
+    const float * out_mul = nullptr;
+    const float * out_add = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {
