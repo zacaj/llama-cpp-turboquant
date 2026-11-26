@@ -5776,7 +5776,37 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
-        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
+        ggml_tensor * hc_post = cgraph->nodes[i + 3];
+        // followed by the next hyper-connection mix's RMS_NORM -> MUL of the new residual: one kernel computes both
+        for (const bool has_reshape : { true, false }) {
+            const int n_ops = 6 + has_reshape;
+            if (i + n_ops > cgraph->n_nodes) {
+                continue;
+            }
+            ggml_tensor * rs  = has_reshape ? cgraph->nodes[i + 4] : hc_post;
+            ggml_tensor * rms = cgraph->nodes[i + 4 + has_reshape];
+            ggml_tensor * mul = cgraph->nodes[i + 5 + has_reshape];
+            if ((has_reshape && (rs->op != GGML_OP_RESHAPE || rs->src[0] != hc_post)) ||
+                    rms->op != GGML_OP_RMS_NORM || rms->src[0] != rs ||
+                    mul->op != GGML_OP_MUL || (mul->src[0] != rms && mul->src[1] != rms)) {
+                continue;
+            }
+            ggml_op ops[7] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+            int n = 4;
+            if (has_reshape) {
+                ops[n++] = GGML_OP_RESHAPE;
+            }
+            ops[n++] = GGML_OP_RMS_NORM;
+            ops[n++] = GGML_OP_MUL;
+            const int out_nodes[] = { i + 3, i + n_ops - 1 };
+            if (!ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, out_nodes, 2)) {
+                continue;
+            }
+            if (ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, hc_post, node, cgraph->nodes[i + 2], rms, mul)) {
+                return n_ops - 1;
+            }
+        }
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, hc_post, node, cgraph->nodes[i + 2]);
         return 3;
     }
 

@@ -4873,6 +4873,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
+    const bool    with_norm; // then RMS_NORM -> MUL(weight) of the result, as the next qwen4exp mix does
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4880,14 +4881,15 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
+        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, with_norm);
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
     bool run_whole_graph() override { return gated; }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false,
+                      bool with_norm = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), with_norm(with_norm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -4910,6 +4912,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         }
 
         out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        if (with_norm) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_set_name(w, "norm_w");
+            ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), w);
+            // both the hc_post result and its norm are outputs
+            out = ggml_add(ctx, normed, out);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -11201,6 +11210,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    for (int64_t n_embd : {31, 128, 1024, 2560}) {
+        for (int64_t n_tokens : {1, 3}) {
+            test_cases.emplace_back(new test_dsv4_hc_post(n_embd, n_tokens, true, true, true)); // + the next mix's norm
+        }
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
