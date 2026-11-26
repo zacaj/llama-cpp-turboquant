@@ -6,6 +6,7 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "ggml-moe-cache.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -286,6 +288,82 @@ struct moe_cache_lru {
         clock[il] += n_tokens;
         return true;
     }
+
+    // the first n slots in the order victim() would take them: the empty slots, then by age/2^class, merging the lists
+    void eviction_order(std::vector<int32_t> & out, size_t n) const {
+        out.clear();
+        for (int32_t s = 0; s < n_slots && out.size() < n; ++s) {
+            if (key_of[s] < 0) {
+                out.push_back(s);
+            }
+        }
+        int32_t cur[n_class];
+        for (int c = 0; c < n_class; ++c) {
+            cur[c] = head[c];
+        }
+        while (out.size() < n) {
+            int    best       = -1;
+            double best_score = -1.0;
+            for (int c = 0; c < n_class; ++c) {
+                while (cur[c] >= 0 && key_of[cur[c]] < 0) {
+                    cur[c] = next[cur[c]];
+                }
+                if (cur[c] < 0) {
+                    continue;
+                }
+                const int32_t key   = key_of[cur[c]];
+                const double  score = std::ldexp((double) (clock[key_layer(key)] - last_use[key]), -c);
+                if (score > best_score) {
+                    best       = c;
+                    best_score = score;
+                }
+            }
+            if (best < 0) {
+                break;
+            }
+            out.push_back(cur[best]);
+            cur[best] = next[cur[best]];
+        }
+    }
+
+    // apply a lookup made on the device: the ids it looked up and the (expert, slot) fills it made, in order
+    void replay(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, const int32_t * fills, int32_t n_fills,
+                size_t & n_hit) {
+        if (++seen_gen == 0) {
+            std::fill(seen.begin(), seen.end(), 0);
+            seen_gen = 1;
+        }
+        uniq.clear();
+        for (size_t i = 0; i < n_ids; ++i) {
+            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
+            if (seen[ids[i]] != seen_gen) {
+                seen[ids[i]] = seen_gen;
+                uniq.push_back(ids[i]);
+            }
+        }
+        int32_t * slots = slot_map[il];
+        for (int32_t e : uniq) {
+            use(il, make_key(il, e));
+        }
+        for (int32_t f = 0; f < n_fills; ++f) {
+            const int32_t e = fills[2*f + 0];
+            const int32_t s = fills[2*f + 1];
+            GGML_ASSERT(e >= 0 && e < n_expert && s >= 0 && s < n_slots);
+            if (key_of[s] >= 0) {
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+            } else {
+                n_filled++;
+            }
+            key_of[s] = make_key(il, e);
+            slots[e]  = s;
+        }
+        for (int32_t e : uniq) {
+            GGML_ASSERT(slots[e] < n_slots && "device and host MoE cache diverged");
+            move(slots[e], class_of(make_key(il, e)));
+        }
+        n_hit = uniq.size() - std::min<size_t>(uniq.size(), n_fills);
+        clock[il] += n_tokens;
+    }
 };
 
 using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
@@ -350,6 +428,12 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+
+        // device lookups (see ggml-moe-cache.h), for ubatches of up to max_tokens_dev tokens, 0 if not used
+        int32_t max_tokens_dev = 0;
+        int32_t n_victims      = 0; // published per graph
+        int32_t off_pub        = -1;
+        int32_t off_dev        = -1;
     };
 
     struct layer {
@@ -362,6 +446,26 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+
+        // device lookups: the host expert addresses and the log in the device state
+        int32_t off_host = -1;
+        int32_t off_log  = -1;
+        int32_t max_ids  = 0;
+    };
+
+    // the device state of the lookups made on a device, see ggml-moe-cache.h
+    struct dev_state {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * state = nullptr;
+        std::vector<int32_t> host; // the state up to the logs, as last uploaded
+        std::vector<int32_t> logs; // the logs, as read back
+        int32_t off_pub  = 0;      // the published parts of the groups, contiguous
+        int32_t n_pub    = 0;
+        int32_t off_logs = 0;      // the logs of the layers, contiguous, up to the end
+        int32_t n_logs   = 0;
+        bool dirty = true;  // the host changed the cache of the device: upload the state before the next graph
+        bool armed = false; // the last graph may have made device lookups
     };
 
     struct binding {
@@ -402,6 +506,13 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
+
+    // device lookups: the misses of small ubatches are resolved and copied on the device (LLAMA_MOE_CACHE_DEVICE=0 disables)
+    bool dev_lookup = false;
+    int32_t n_expert_model = 0;
+    int32_t gen = 0; // stamp of the last published graph
+    std::vector<dev_state> dstates; // per device
+    std::vector<int32_t> order;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -727,6 +838,259 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        if (!no_alloc) {
+            init_device_lookups(model);
+        }
+    }
+
+    // device lookups need the host experts in device-readable host memory and no misses on the CPU
+    void init_device_lookups(const llama_model & model) {
+        if (const char * env = getenv("LLAMA_MOE_CACHE_DEVICE"); env != nullptr && std::string(env) == "0") {
+            return;
+        }
+        if (n_zero > 0) {
+            return;
+        }
+        n_expert_model = (int32_t) model.hparams.n_expert;
+        const int32_t n_layer = (int32_t) layers.size();
+        dstates.resize(devices.size());
+
+        for (size_t id = 0; id < devices.size(); ++id) {
+            device & d = devices[id];
+            ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+            if (host_buft == nullptr) {
+                continue;
+            }
+            // the groups that can use device lookups: host experts in the pinned host buffer of the device, 16-byte units
+            bool any = false;
+            for (group & g : groups) {
+                if (g.id != (int32_t) id || g.n_slots == 0 || g.ref.size() > GGML_MOE_CACHE_MAX_TENSORS ||
+                        g.ref[0]->ne[2] != n_expert_model) {
+                    continue;
+                }
+                bool ok = true;
+                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    ok = ok && g.ref[ip]->nb[2] % 16 == 0 && (uintptr_t) g.banks[ip]->data % 16 == 0;
+                }
+                for (int32_t il : g.layers) {
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        ok = ok && w->buffer != nullptr && ggml_backend_buffer_get_type(w->buffer) == host_buft &&
+                             (uintptr_t) w->data % 16 == 0;
+                    }
+                }
+                // the experts a graph looks up in a group must fit in it, they are not evicted during the graph
+                // twice their number is published in victims, the device scans for a free slot past that
+                const int32_t per_token = (int32_t) g.layers.size()*n_expert_used;
+                g.max_tokens_dev = ok ? std::min<int32_t>(8, (g.n_slots - 1)/per_token) : 0;
+                if (g.max_tokens_dev > 0) {
+                    g.n_victims = std::min<int32_t>(g.n_slots, 2*per_token*g.max_tokens_dev);
+                    any = true;
+                }
+            }
+            if (!any) {
+                continue;
+            }
+
+            // layout: slot maps | published parts | device parts | host expert addresses | logs
+            dev_state & ds = dstates[id];
+            int32_t cur = n_layer*n_expert_model;
+            auto even = [&]() { cur += cur & 1; };
+            ds.off_pub = cur;
+            for (group & g : groups) {
+                if (g.id == (int32_t) id && g.max_tokens_dev > 0) {
+                    g.off_pub = cur;
+                    cur += GGML_MOE_CACHE_P_VICTIMS + g.n_victims;
+                }
+            }
+            ds.n_pub = cur - ds.off_pub;
+            for (group & g : groups) {
+                if (g.id == (int32_t) id && g.max_tokens_dev > 0) {
+                    even();
+                    g.off_dev = cur;
+                    cur += GGML_MOE_CACHE_D_KEY_OF + 2*g.n_slots;
+                }
+            }
+            for (group & g : groups) {
+                if (g.id == (int32_t) id && g.max_tokens_dev > 0) {
+                    for (int32_t il : g.layers) {
+                        even();
+                        layers[il].off_host = cur;
+                        cur += 2*GGML_MOE_CACHE_MAX_TENSORS;
+                    }
+                }
+            }
+            ds.off_logs = cur;
+            for (group & g : groups) {
+                if (g.id == (int32_t) id && g.max_tokens_dev > 0) {
+                    for (int32_t il : g.layers) {
+                        layers[il].max_ids = g.max_tokens_dev*n_expert_used;
+                        layers[il].off_log = cur;
+                        cur += GGML_MOE_CACHE_LOG_SIZE(layers[il].max_ids);
+                    }
+                }
+            }
+            ds.n_logs = cur - ds.off_logs;
+
+            ggml_init_params params = {
+                /*.mem_size   =*/ ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ds.ctx.reset(ggml_init(params));
+            ds.state = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I32, cur);
+            ggml_set_name(ds.state, "moe_cache.state");
+            ds.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ds.ctx.get(), d.buft));
+            if (!ds.buf) {
+                throw std::runtime_error("failed to allocate the MoE cache device state");
+            }
+            // as a weight, the lookups that read it run on the device
+            ggml_backend_buffer_set_usage(ds.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_buffer_clear(ds.buf.get(), 0);
+            ds.host.assign(ds.off_logs, 0);
+            ds.logs.assign(ds.n_logs, 0);
+            dev_lookup = true;
+
+            LLAMA_LOG_INFO("%s: %10s MoE cache device lookups for ubatches of up to %d tokens, state = %.2f KiB\n", __func__,
+                ggml_backend_buft_name(d.buft), [&]() { int32_t m = 0; for (const group & g : groups) { if (g.id == (int32_t) id && g.max_tokens_dev > 0) { m = m == 0 ? g.max_tokens_dev : std::min(m, g.max_tokens_dev); } } return m; }(),
+                cur*sizeof(int32_t)/1024.0);
+        }
+    }
+
+    static void put_u64(int32_t * p, uint64_t v) {
+        p[0] = (int32_t) (uint32_t) v;
+        p[1] = (int32_t) (uint32_t) (v >> 32);
+    }
+
+    // the whole state but the published parts and the logs, from the host cache
+    void upload_state(size_t id) {
+        dev_state & ds = dstates[id];
+        int32_t * h = ds.host.data();
+        for (const group & g : groups) {
+            if (g.id != (int32_t) id || g.max_tokens_dev == 0) {
+                continue;
+            }
+            for (int32_t il : g.layers) {
+                const int32_t * slots = g.lru.slot_map[il];
+                std::copy(slots, slots + n_expert_model, h + il*n_expert_model);
+                const layer & l = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    put_u64(h + l.off_host + 2*ip, (uint64_t) (uintptr_t) l.experts[ip]->data);
+                }
+            }
+            int32_t * dv = h + g.off_dev;
+            dv[GGML_MOE_CACHE_D_N_TENSORS] = (int32_t) g.banks.size();
+            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                put_u64(dv + GGML_MOE_CACHE_D_BYTES + 2*ip, g.ref[ip]->nb[2]);
+                put_u64(dv + GGML_MOE_CACHE_D_BANKS + 2*ip, (uint64_t) (uintptr_t) g.banks[ip]->data);
+            }
+            std::copy(g.lru.key_of.begin(), g.lru.key_of.end(), dv + GGML_MOE_CACHE_D_KEY_OF);
+            std::fill(dv + GGML_MOE_CACHE_D_KEY_OF + g.n_slots, dv + GGML_MOE_CACHE_D_KEY_OF + 2*g.n_slots, 0); // stamps
+        }
+        ggml_backend_tensor_set_async(devices[id].backend, ds.state, h, 0, ds.off_logs*sizeof(int32_t));
+        ds.dirty = false;
+    }
+
+    // replay the device lookups of the last graph, then publish the victims of the next one
+    void before_compute() {
+        if (!dev_lookup) {
+            return;
+        }
+        for (size_t id = 0; id < dstates.size(); ++id) {
+            dev_state & ds = dstates[id];
+            if (ds.state == nullptr) {
+                continue;
+            }
+            ggml_backend_t backend = devices[id].backend;
+            // the last graph and the uploads from ds.host are done before the host changes either
+            ggml_backend_synchronize(backend);
+            if (ds.armed) {
+                ggml_backend_tensor_get_async(backend, ds.state, ds.logs.data(), ds.off_logs*sizeof(int32_t), ds.n_logs*sizeof(int32_t));
+                ggml_backend_synchronize(backend);
+                replay_logs(id);
+            }
+        }
+        gen++;
+        for (size_t id = 0; id < dstates.size(); ++id) {
+            dev_state & ds = dstates[id];
+            if (ds.state == nullptr) {
+                continue;
+            }
+            if (ds.dirty) {
+                upload_state(id);
+            }
+            for (const group & g : groups) {
+                if (g.id != (int32_t) id || g.max_tokens_dev == 0) {
+                    continue;
+                }
+                int32_t * p = ds.host.data() + g.off_pub;
+                g.lru.eviction_order(order, g.n_victims);
+                p[GGML_MOE_CACHE_P_HEAD]      = 0;
+                p[GGML_MOE_CACHE_P_N_VICTIMS] = (int32_t) order.size();
+                p[GGML_MOE_CACHE_P_GEN]       = gen;
+                std::copy(order.begin(), order.end(), p + GGML_MOE_CACHE_P_VICTIMS);
+            }
+            ggml_backend_tensor_set_async(devices[id].backend, ds.state, ds.host.data() + ds.off_pub, ds.off_pub*sizeof(int32_t),
+                ds.n_pub*sizeof(int32_t));
+            ds.armed = true;
+        }
+    }
+
+    void replay_logs(size_t id) {
+        dev_state & ds = dstates[id];
+        for (size_t il = 0; il < layers.size(); ++il) {
+            layer & l = layers[il];
+            if (l.ig < 0 || l.off_log < 0 || groups[l.ig].id != (int32_t) id) {
+                continue;
+            }
+            const int32_t * log = ds.logs.data() + (l.off_log - ds.off_logs);
+            if (log[GGML_MOE_CACHE_L_GEN] != gen) {
+                continue; // not looked up on the device by the last graph
+            }
+            group & g = groups[l.ig];
+            const int32_t   n_ids   = log[GGML_MOE_CACHE_L_N_IDS];
+            const int32_t   n_fills = log[GGML_MOE_CACHE_L_N_FILLS];
+            const int32_t * lids    = log + GGML_MOE_CACHE_L_IDS;
+            const int32_t * fills   = lids + l.max_ids;
+            GGML_ASSERT(n_ids > 0 && n_ids <= l.max_ids && n_fills >= 0 && n_fills <= n_ids);
+            if (trace != nullptr) {
+                ids.assign(lids, lids + n_ids);
+                write_trace((int32_t) il, n_expert_used);
+            }
+            size_t n_hit = 0;
+            g.lru.replay((int32_t) il, lids, n_ids, n_ids/n_expert_used, fills, n_fills, n_hit);
+            size_t expert_bytes = 0;
+            for (const ggml_tensor * w : l.experts) {
+                expert_bytes += w->nb[2];
+            }
+            stats_small.hits   += n_hit;
+            stats_small.misses += n_fills;
+            stats_small.bytes  += n_fills*expert_bytes;
+        }
+    }
+
+    // the device lookup of the selected experts of layer il for n_tokens tokens, nullptr if not made on the device
+    ggml_tensor * build_device_lookup(ggml_context * ctx0, int32_t il, ggml_tensor * ids, int64_t n_tokens) const {
+        if (!dev_lookup || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || layers[il].off_log < 0) {
+            return nullptr;
+        }
+        const layer & l = layers[il];
+        const group & g = groups[l.ig];
+        if (n_tokens == 0 || n_tokens > g.max_tokens_dev || ggml_nelements(ids) > l.max_ids) {
+            return nullptr;
+        }
+        int32_t params[GGML_MOE_CACHE_N_PARAMS];
+        params[GGML_MOE_CACHE_IL]            = il;
+        params[GGML_MOE_CACHE_N_EXPERT]      = n_expert_model;
+        params[GGML_MOE_CACHE_N_SLOTS]       = g.n_slots;
+        params[GGML_MOE_CACHE_OFF_SLOT_MAPS] = 0;
+        params[GGML_MOE_CACHE_OFF_PUB]       = g.off_pub;
+        params[GGML_MOE_CACHE_OFF_DEV]       = g.off_dev;
+        params[GGML_MOE_CACHE_OFF_HOST]      = l.off_host;
+        params[GGML_MOE_CACHE_OFF_LOG]       = l.off_log;
+        params[GGML_MOE_CACHE_MAX_IDS]       = l.max_ids;
+        return ggml_moe_cache_lookup(ctx0, ids, dstates[g.id].state, params);
     }
 
     // the device that caches layer il
@@ -967,6 +1331,10 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
+        if (!dstates.empty() && dstates[g.id].state != nullptr) {
+            dstates[g.id].dirty = true;
+        }
+
         return true;
     }
 
@@ -1035,6 +1403,16 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
+    // small ubatches look up their experts on the device: no split and no host round trip
+    if (cpu_map == nullptr) {
+        if (ggml_tensor * slots = pimpl->build_device_lookup(ctx0, il, ids, selected_experts->ne[1])) {
+            ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+            g.cb(slots, "ffn_moe_slots", il);
+            ggml_build_forward_expand(g.gf, slots);
+            return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+        }
+    }
+
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
@@ -1087,6 +1465,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
+void llama_moe_cache::before_compute() {
+    pimpl->before_compute();
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
@@ -1096,6 +1478,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    }
+    for (const auto & ds : pimpl->dstates) {
+        if (ds.buf) {
+            res[ggml_backend_buffer_get_type(ds.buf.get())] += ggml_backend_buffer_get_size(ds.buf.get());
+        }
     }
     return res;
 }
