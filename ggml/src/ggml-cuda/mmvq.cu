@@ -1722,27 +1722,20 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_1_size   = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
 
-    // reuse the q8_1 copy of src1 when the previous MMVQ on this stream quantized the same tensor
-    ggml_backend_cuda_context::mmvq_q8_1_cache_entry & q8_1_cache = ctx.mmvq_q8_1_cache[ctx.curr_stream_no];
-    const bool q8_1_hit = q8_1_cache.src1 == src1 && q8_1_cache.data == src1->data && q8_1_cache.size == q8_1_size &&
-                          std::equal(src1->ne, src1->ne + GGML_MAX_DIMS, q8_1_cache.ne) &&
-                          std::equal(src1->nb, src1->nb + GGML_MAX_DIMS, q8_1_cache.nb);
-    if (!q8_1_hit) {
-        q8_1_cache.reset();
-        q8_1_cache.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_1_size);
+    // reuse the q8_1 copy of src1 when an earlier MMVQ on this stream quantized the same tensor
+    ggml_backend_cuda_context::mmvq_q8_1_cache_t & q8_1_cache = ctx.mmvq_q8_1_cache[ctx.curr_stream_no];
+    ggml_backend_cuda_context::mmvq_q8_1_cache_entry * q8_1_entry = q8_1_cache.find(src1, q8_1_size);
+    if (q8_1_entry == nullptr) {
+        q8_1_entry = &q8_1_cache.alloc(ctx.pool(), q8_1_size);
 
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, q8_1_cache.buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, q8_1_entry->buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
 
-        q8_1_cache.src1 = src1;
-        q8_1_cache.data = src1->data;
-        q8_1_cache.size = q8_1_size;
-        std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, q8_1_cache.ne);
-        std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, q8_1_cache.nb);
+        q8_1_entry->set(src1, q8_1_size);
     }
-    char * src1_q8_1 = q8_1_cache.buf->get();
+    char * src1_q8_1 = q8_1_entry->buf->get();
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
