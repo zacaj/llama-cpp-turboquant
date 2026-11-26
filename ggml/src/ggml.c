@@ -1145,6 +1145,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "MOE_CACHE_LOOKUP",
+    "MOE_CACHE_MERGE",
 
     "UNARY",
 
@@ -1164,7 +1165,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1260,7 +1261,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
-    "moe_cache_lookup(ids, state)",
+    "moe_cache_lookup(ids, state, x)",
+    "moe_cache_merge(experts, slots, state)",
 
     "unary(x)",
 
@@ -1280,7 +1282,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6695,10 +6697,13 @@ struct ggml_tensor * ggml_moe_cache_lookup(
         struct ggml_context * ctx,
         struct ggml_tensor  * ids,
         struct ggml_tensor  * state,
+        struct ggml_tensor  * x,
         const int32_t       * params) {
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
     GGML_ASSERT(state->type == GGML_TYPE_I32 && ggml_is_contiguous(state));
     GGML_ASSERT(ggml_nelements(ids) <= params[GGML_MOE_CACHE_MAX_IDS]);
+    GGML_ASSERT(x == NULL || (x->type == GGML_TYPE_F32 && x->ne[0] % 4 == 0 && x->nb[0] == sizeof(float) &&
+                              x->ne[2] == 1 && x->ne[3] == 1));
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(ids));
 
@@ -6707,6 +6712,31 @@ struct ggml_tensor * ggml_moe_cache_lookup(
     result->op     = GGML_OP_MOE_CACHE_LOOKUP;
     result->src[0] = ids;
     result->src[1] = state;
+    result->src[2] = x;
+
+    return result;
+}
+
+// ggml_moe_cache_merge
+
+struct ggml_tensor * ggml_moe_cache_merge(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * experts,
+        struct ggml_tensor  * slots,
+        struct ggml_tensor  * state,
+        const int32_t       * params) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && ggml_is_contiguous(experts) && experts->ne[0] % 4 == 0);
+    GGML_ASSERT(slots->type == GGML_TYPE_I32 && ggml_nelements(slots) == experts->ne[1]*experts->ne[2]);
+    GGML_ASSERT(state->type == GGML_TYPE_I32);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, experts);
+
+    ggml_set_op_params(result, params, GGML_MOE_CACHE_N_PARAMS*sizeof(int32_t));
+
+    result->op     = GGML_OP_MOE_CACHE_MERGE;
+    result->src[0] = experts;
+    result->src[1] = slots;
+    result->src[2] = state;
 
     return result;
 }
