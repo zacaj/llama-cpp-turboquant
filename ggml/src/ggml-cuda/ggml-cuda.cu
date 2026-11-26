@@ -4211,9 +4211,9 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
-// MUL_MAT -> [VIEW/RESHAPE] -> UNARY(SILU|GELU) -> MUL with a tensor computed before the MUL_MAT: the matvec applies
-// the activation and the multiply in its epilogue (fusion.gate_out with gate_out_is_up), e.g. the gated delta net
-// output gate norm(o) * silu(z). Returns the number of fused nodes (0: no match).
+// MUL_MAT -> [VIEW/RESHAPE] -> UNARY(SILU|GELU|SIGMOID) -> MUL with a tensor computed before the MUL_MAT: the matvec
+// applies the activation and the multiply in its epilogue (fusion.gate_out with gate_out_is_up), e.g. the gated delta
+// net output gate norm(o) * silu(z) or norm(o) * sigmoid(z). Returns the number of fused nodes (0: no match).
 static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int node_idx,
                                                  const ggml_tensor ** multiplier, ggml_glu_op * glu_op) {
     const ggml_tensor * mm = cgraph->nodes[node_idx];
@@ -4251,6 +4251,7 @@ static int ggml_cuda_match_mul_mat_vec_q_act_mul(const ggml_cgraph * cgraph, int
         switch (ggml_get_unary_op(unary)) {
             case GGML_UNARY_OP_SILU: *glu_op = GGML_GLU_OP_SWIGLU; break;
             case GGML_UNARY_OP_GELU: *glu_op = GGML_GLU_OP_GEGLU;  break;
+            case GGML_UNARY_OP_SIGMOID: *glu_op = GGML_CUDA_GLU_OP_SIGMOID; break;
             default: continue;
         }
 

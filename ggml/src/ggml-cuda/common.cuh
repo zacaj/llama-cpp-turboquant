@@ -1602,6 +1602,9 @@ struct ggml_backend_cuda_context {
     }
 };
 
+// CUDA-only GLU op for the matvec fusion epilogues: result * sigmoid(gate) (no ggml GLU op has a sigmoid gate)
+constexpr ggml_glu_op GGML_CUDA_GLU_OP_SIGMOID = GGML_GLU_OP_COUNT;
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
