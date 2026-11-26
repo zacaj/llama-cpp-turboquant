@@ -2294,6 +2294,24 @@ static bool ggml_cuda_quantized_mul_mat_reads(const ggml_cgraph * cgraph, int no
     return false;
 }
 
+// run produce(q8_1) where q8_1 is null, or, when one token's row t (f32) is read by a quantized matvec soon after
+// node_idx, a q8_1 input cache entry the producer also writes t into
+template <typename F>
+static void ggml_cuda_produce_with_q8_1(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int node_idx,
+                                        const ggml_tensor * t, F && produce) {
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nrows(t) != 1 ||
+            t->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_cuda_quantized_mul_mat_reads(cgraph, node_idx, t)) {
+        produce(nullptr);
+        return;
+    }
+    const size_t q8_1_size = t->ne[0] * sizeof(block_q8_1)/QK8_1;
+    ggml_backend_cuda_context::mmvq_q8_1_cache_entry & entry =
+        cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no].alloc(cuda_ctx->pool(), q8_1_size);
+    produce(entry.buf->get());
+    entry.set(t, q8_1_size);
+    entry.fresh = true;
+}
+
 // try and fuse nodes and return the number of nodes to skip (or GGML_CUDA_FUSED_SINGLE)
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3046,7 +3064,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 const char * d0 = (const char *) mul->data;
                 const char * d1 = d0 + ggml_nbytes(mul);
                 if (!(d0 < v1 && v0 < d1)) {
-                    ggml_cuda_op_unary_mul(*cuda_ctx, un, mul, node->src[0]);
+                    ggml_cuda_produce_with_q8_1(cuda_ctx, cgraph, i + 3, mul, [&](void * q8_1) {
+                        ggml_cuda_op_unary_mul(*cuda_ctx, un, mul, node->src[0], q8_1);
+                    });
                     return 2;
                 }
             }
@@ -3056,7 +3076,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_cuda_produce_with_q8_1(cuda_ctx, cgraph, i + 2, cgraph->nodes[i + 1], [&](void * q8_1) {
+            ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], nullptr, q8_1);
+        });
         return 1;
     }
 
