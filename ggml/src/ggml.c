@@ -7,6 +7,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-moe-cache.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -1143,6 +1144,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "MOE_CACHE_LOOKUP",
 
     "UNARY",
 
@@ -1260,6 +1262,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "moe_cache_lookup(ids, state)",
 
     "unary(x)",
 
@@ -6916,6 +6919,28 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_moe_cache_lookup
+
+struct ggml_tensor * ggml_moe_cache_lookup(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * state,
+        const int32_t       * params) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(state->type == GGML_TYPE_I32 && ggml_is_contiguous(state));
+    GGML_ASSERT(ggml_nelements(ids) <= params[GGML_MOE_CACHE_MAX_IDS]);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(ids));
+
+    ggml_set_op_params(result, params, GGML_MOE_CACHE_N_PARAMS*sizeof(int32_t));
+
+    result->op     = GGML_OP_MOE_CACHE_LOOKUP;
+    result->src[0] = ids;
+    result->src[1] = state;
 
     return result;
 }

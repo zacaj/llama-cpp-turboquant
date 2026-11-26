@@ -424,6 +424,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_MOE_CACHE_LOOKUP,
 
         GGML_OP_UNARY,
 
@@ -2605,6 +2606,15 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // MoE expert cache lookup (see ggml-moe-cache.h): the slots of the selected experts ids (I32), the misses take
+    // victim slots and are copied there from the host experts; updates state (I32, device) in place
+    // params: GGML_MOE_CACHE_N_PARAMS values of enum ggml_moe_cache_param
+    GGML_API struct ggml_tensor * ggml_moe_cache_lookup(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * state,
+            const int32_t       * params);
 
     // custom operators
 
