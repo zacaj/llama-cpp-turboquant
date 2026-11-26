@@ -8684,11 +8684,12 @@ struct test_cont_unary_mul : public test_case {
     const int64_t n;      // head size
     const int64_t heads;
     const bool swap;      // unary result is the first MUL operand
+    const bool mm;        // a quantized matvec reads the result (the output projection), so it is also written as q8_1
 
-    test_cont_unary_mul(ggml_unary_op op, ggml_type type, int64_t n, int64_t heads, bool swap)
-        : op(op), type(type), n(n), heads(heads), swap(swap) {}
+    test_cont_unary_mul(ggml_unary_op op, ggml_type type, int64_t n, int64_t heads, bool swap, bool mm = false)
+        : op(op), type(type), n(n), heads(heads), swap(swap), mm(mm) {}
 
-    std::string vars() override { return VARS_TO_STR5(op, type, n, heads, swap); }
+    std::string vars() override { return VARS_TO_STR6(op, type, n, heads, swap, mm); }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -8698,7 +8699,7 @@ struct test_cont_unary_mul : public test_case {
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override {
-        return type == GGML_TYPE_F32 ? 1e-7 : 5e-5;
+        return mm ? 5e-4 : type == GGML_TYPE_F32 ? 1e-7 : 5e-5;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -8709,6 +8710,9 @@ struct test_cont_unary_mul : public test_case {
         ggml_tensor * act   = ggml_unary(ctx, gc, op);
         ggml_tensor * other = ggml_new_tensor_1d(ctx, type, n*heads);
         ggml_tensor * out   = swap ? ggml_mul(ctx, act, other) : ggml_mul(ctx, other, act);
+        if (mm) {
+            out = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n*heads, 64), out);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -14204,6 +14208,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_cont_unary_mul(op, type, 100, 3, swap));
             }
         }
+        test_cases.emplace_back(new test_cont_unary_mul(op, GGML_TYPE_F32, 256, 24, false, true));
+        test_cases.emplace_back(new test_cont_unary_mul(op, GGML_TYPE_F32, 128, 4, true, true));
+        test_cases.emplace_back(new test_cont_unary_mul(op, GGML_TYPE_F32, 96, 5, false, true));
     }
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
         for (bool reorder : {false, true}) {
