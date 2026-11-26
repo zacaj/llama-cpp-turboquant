@@ -5599,7 +5599,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
         ggml_tensor * mul = cgraph->nodes[i + 1];
         // when the next MUL_MAT reads the result on MMVQ, also write it as q8_1 into that MMVQ's input cache
-        ggml_backend_cuda_context::mmvq_q8_1_cache_entry & q8_1_cache = cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no];
+        ggml_backend_cuda_context::mmvq_q8_1_cache_t & q8_1_cache = cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no];
         const ggml_tensor * consumer = ggml_cuda_next_mul_mat(cgraph, i + 2);
         const bool want_q8_1 = mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
                                mul->ne[0] % MATRIX_ROW_PADDING == 0 && consumer && consumer->op == GGML_OP_MUL_MAT &&
@@ -5607,17 +5607,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                                ggml_cuda_should_fuse_mul_mat_vec_q(consumer, true);
         if (want_q8_1) {
             const size_t q8_1_size = ggml_nrows(mul) * mul->ne[0] * sizeof(block_q8_1)/QK8_1;
-            q8_1_cache.reset();
-            q8_1_cache.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(), q8_1_size);
-            if (ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul, q8_1_cache.buf->get())) {
-                q8_1_cache.src1 = mul;
-                q8_1_cache.data = mul->data;
-                q8_1_cache.size = q8_1_size;
-                std::copy(mul->ne, mul->ne + GGML_MAX_DIMS, q8_1_cache.ne);
-                std::copy(mul->nb, mul->nb + GGML_MAX_DIMS, q8_1_cache.nb);
-                q8_1_cache.fresh = true;
-            } else {
-                q8_1_cache.reset();
+            ggml_backend_cuda_context::mmvq_q8_1_cache_entry & entry = q8_1_cache.alloc(cuda_ctx->pool(), q8_1_size);
+            if (ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul, entry.buf->get())) {
+                entry.set(mul, q8_1_size);
+                entry.fresh = true;
             }
         } else {
             ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul);
@@ -5667,7 +5660,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
 // drop the cached q8_1 copies of MMVQ inputs that the nodes first..last (just computed) wrote over
 static void ggml_cuda_mmvq_q8_1_cache_check(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int first, int last) {
-    for (ggml_backend_cuda_context::mmvq_q8_1_cache_entry & e : cuda_ctx->mmvq_q8_1_cache) {
+    for (ggml_backend_cuda_context::mmvq_q8_1_cache_t & cache : cuda_ctx->mmvq_q8_1_cache)
+    for (int k = 0; k < cache.n; ++k) {
+        ggml_backend_cuda_context::mmvq_q8_1_cache_entry & e = cache.e[k];
         if (e.fresh) {
             // written by these nodes from their final output: their intermediates may alias it
             e.fresh = false;
@@ -5685,7 +5680,7 @@ static void ggml_cuda_mmvq_q8_1_cache_check(ggml_backend_cuda_context * cuda_ctx
             }
             const char * n0 = (const char *) n->data;
             if (n0 < c1 && c0 < n0 + ggml_nbytes(n)) {
-                e.reset();
+                e.invalidate();
                 break;
             }
         }

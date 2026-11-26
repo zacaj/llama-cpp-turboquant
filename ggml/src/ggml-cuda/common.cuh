@@ -1530,9 +1530,10 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 
-    // MMVQ: the last src1 quantized to q8_1 on each stream, reused by the next MMVQ on that stream that reads the
-    // same tensor (q/k/v, gate/up, ...). Reset for each graph evaluation and dropped when a node writes over the
-    // tensor (ggml_cuda_mmvq_q8_1_cache_check). Declared after pools so that it is destroyed first.
+    // MMVQ: the last few src1 quantized to q8_1 on each stream, reused by later MMVQs on that stream that read the
+    // same tensor (q/k/v, gate/up, routed + shared experts, ...). Reset for each graph evaluation and invalidated when
+    // a node writes over the tensor (ggml_cuda_mmvq_q8_1_cache_check). Declared after pools so that it is destroyed
+    // first. Buffers are only ever freed all together, newest first, so the pool sees LIFO frees (required by VMM).
     struct mmvq_q8_1_cache_entry {
         const ggml_tensor * src1 = nullptr;
         const void *        data = nullptr;
@@ -1542,18 +1543,61 @@ struct ggml_backend_cuda_context {
         bool                fresh = false; // just written by a producer (rms_norm), skip its own invalidation check
         std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
 
-        void reset() {
+        void set(const ggml_tensor * t, size_t sz) {
+            src1 = t;
+            data = t->data;
+            size = sz;
+            std::copy(t->ne, t->ne + GGML_MAX_DIMS, ne);
+            std::copy(t->nb, t->nb + GGML_MAX_DIMS, nb);
+        }
+        // by memory, not by tensor: views / reshapes of a cached tensor hit too
+        bool matches(const ggml_tensor * t, size_t sz) const {
+            return src1 != nullptr && src1->type == t->type && data == t->data && size == sz &&
+                   std::equal(t->ne, t->ne + GGML_MAX_DIMS, ne) && std::equal(t->nb, t->nb + GGML_MAX_DIMS, nb);
+        }
+        // the buffer stays allocated until the whole cache is flushed
+        void invalidate() {
             src1  = nullptr;
             data  = nullptr;
             fresh = false;
-            buf.reset();
         }
     };
-    mmvq_q8_1_cache_entry mmvq_q8_1_cache[GGML_CUDA_MAX_STREAMS];
+    struct mmvq_q8_1_cache_t {
+        static constexpr int N = 4;
+        mmvq_q8_1_cache_entry e[N];
+        int n = 0;
+
+        mmvq_q8_1_cache_entry * find(const ggml_tensor * t, size_t sz) {
+            for (int k = 0; k < n; ++k) {
+                if (e[k].matches(t, sz)) {
+                    return &e[k];
+                }
+            }
+            return nullptr;
+        }
+        // a new entry with an sz-byte buffer; flushes everything when full
+        mmvq_q8_1_cache_entry & alloc(ggml_cuda_pool & pool, size_t sz) {
+            if (n == N) {
+                flush();
+            }
+            mmvq_q8_1_cache_entry & x = e[n++];
+            x.invalidate();
+            x.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(pool, sz);
+            return x;
+        }
+        void flush() {
+            for (int k = n - 1; k >= 0; --k) {
+                e[k].invalidate();
+                e[k].buf.reset();
+            }
+            n = 0;
+        }
+    };
+    mmvq_q8_1_cache_t mmvq_q8_1_cache[GGML_CUDA_MAX_STREAMS];
 
     void mmvq_q8_1_cache_reset() {
-        for (mmvq_q8_1_cache_entry & e : mmvq_q8_1_cache) {
-            e.reset();
+        for (mmvq_q8_1_cache_t & c : mmvq_q8_1_cache) {
+            c.flush();
         }
     }
 };
