@@ -171,11 +171,20 @@ void llama_memory_hybrid::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p
 }
 
 llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {
+    // a recurrent cache with no layers (an MTP draft context) still keeps a tail cell at the latest
+    // position; it holds no state, so only the attention cache says which positions are held
+    // (otherwise the draft KV window, common_speculative_evict_draft_kv, sees one used cell and never evicts)
+    if (mem_recr->is_empty()) {
+        return mem_attn->seq_pos_min(seq_id);
+    }
     // the min of the total cache is the max of the two caches' min values
     return std::max(mem_attn->seq_pos_min(seq_id), mem_recr->seq_pos_min(seq_id));
 }
 
 llama_pos llama_memory_hybrid::seq_pos_max(llama_seq_id seq_id) const {
+    if (mem_recr->is_empty()) {
+        return mem_attn->seq_pos_max(seq_id);
+    }
     // the max of the total cache is the min of the two caches' max values
     return std::min(mem_attn->seq_pos_max(seq_id), mem_recr->seq_pos_max(seq_id));
 }
