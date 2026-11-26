@@ -3496,9 +3496,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                const bool fused_single = nodes_to_skip == GGML_CUDA_FUSED_SINGLE;
+                if (fused_single) {
+                    nodes_to_skip = 0;
+                }
                 ggml_cuda_mmvq_q8_1_cache_check(cuda_ctx, cgraph, i, i + nodes_to_skip);
 
-                if (nodes_to_skip != 0) {
+                if (nodes_to_skip != 0 || fused_single) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",

@@ -9898,6 +9898,41 @@ struct test_mul_mat_gated_add : public test_case {
     }
 };
 
+// DSV4_HC_PRE -> MUL_MAT(s): the hyper-connection mix can write the q8_1 input of the MMVQs that read it
+struct test_dsv4_hc_pre_mul_mat : public test_case {
+    const ggml_type type;
+    const int64_t n_embd; // MUL_MAT K
+    const int64_t n;
+    const int64_t m;      // tokens
+
+    test_dsv4_hc_pre_mul_mat(ggml_type type, int64_t n_embd, int64_t n, int64_t m)
+        : type(type), n_embd(n_embd), n(n), m(m) {}
+
+    std::string vars() override { return VARS_TO_STR4(type, n_embd, n, m); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_PRE_MUL_MAT";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, m);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, m);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/hc);
+        // two readers: the second reuses the q8_1 copy
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx, type, n_embd, n);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type, n_embd, n);
+        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, w0, mixed), ggml_mul_mat(ctx, w1, mixed));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // RMS_NORM -> MUL(weight) -> MUL_MAT(s): the fused norm can write the q8_1 input of the MMVQs that read it
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type;
@@ -15952,6 +15987,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // hyper-connection mix -> quantized matvecs: q8_1 written by the mix for one token, plus a batch on the unfused path
+    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int64_t n_embd : {512, 2560}) {
+            for (int64_t m_batch : {1, 3}) {
+                test_cases.emplace_back(new test_dsv4_hc_pre_mul_mat(type, n_embd, 256, m_batch));
             }
         }
     }

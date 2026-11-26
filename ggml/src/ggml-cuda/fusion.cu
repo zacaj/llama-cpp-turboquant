@@ -2280,6 +2280,19 @@ static const ggml_tensor * ggml_cuda_next_mul_mat(const ggml_cgraph * cgraph, in
     return nullptr;
 }
 
+// whether a MUL_MAT/MUL_MAT_ID with quantized weights reads t as src1 within a short window from node_idx on
+static bool ggml_cuda_quantized_mul_mat_reads(const ggml_cgraph * cgraph, int node_idx, const ggml_tensor * t) {
+    for (int j = node_idx; j < cgraph->n_nodes && j < node_idx + 64; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[1]->data == t->data &&
+                ggml_is_quantized(n->src[0]->type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// try and fuse nodes and return the number of nodes to skip (or GGML_CUDA_FUSED_SINGLE)
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2289,6 +2302,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    // the hyper-connection mix feeds quantized matvecs (q/k/v, z, the experts): also write it as q8_1 into their input
+    // cache, one token
+    if (node->op == GGML_OP_DSV4_HC_PRE && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            node->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nrows(node) == 1 &&
+            ggml_cuda_quantized_mul_mat_reads(cgraph, i + 1, node)) {
+        const size_t q8_1_size = node->ne[0] * sizeof(block_q8_1)/QK8_1;
+        ggml_backend_cuda_context::mmvq_q8_1_cache_entry & entry =
+            cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no].alloc(cuda_ctx->pool(), q8_1_size);
+        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, entry.buf->get());
+        entry.set(node, q8_1_size);
+        entry.fresh = true;
+        return GGML_CUDA_FUSED_SINGLE;
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
