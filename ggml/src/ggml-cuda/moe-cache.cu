@@ -124,8 +124,170 @@ static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * sl
     return n_cpu;
 }
 
-// thread 0 resolves the slots, then with a doorbell the block publishes the misses left to the CPU with the expert
-// input x and rings it
+// the same as moe_cache_resolve_serial with a thread per id (n_ids <= blockDim.x): the lookups, the hit stamps and
+// the miss ranks are parallel, only the victims of the fills (at most the budget) are taken serially by thread 0
+static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * slots, int32_t * state, int32_t * db,
+                                                 const int n_tokens, const int n_ids, const int il, const int n_expert,
+                                                 const int n_slots, const int off_slot_maps, const int off_pub,
+                                                 const int off_dev, const int off_log, const int max_ids) {
+    int32_t * slot_map = state + off_slot_maps;
+    int32_t * pub      = state + off_pub;
+    int32_t * key_of   = state + off_dev + GGML_MOE_CACHE_D_KEY_OF;
+    int32_t * stamp    = key_of + n_slots;
+    int32_t * log      = state + off_log;
+    int32_t * log_ids  = log + GGML_MOE_CACHE_L_IDS;
+    int32_t * fills    = log_ids + max_ids;
+    int32_t * cpu      = log + GGML_MOE_CACHE_L_CPU(max_ids);
+
+    __shared__ int32_t s_e[MOE_CACHE_RESOLVE_THREADS];    // expert of each id
+    __shared__ int32_t s_s[MOE_CACHE_RESOLVE_THREADS];    // its slot, final after the fills
+    __shared__ int8_t  s_new[MOE_CACHE_RESOLVE_THREADS];  // first miss of its expert in this call
+    __shared__ int8_t  s_cpu[MOE_CACHE_RESOLVE_THREADS];
+    __shared__ int32_t s_fill[MOE_CACHE_RESOLVE_THREADS]; // id of the first miss of each rank
+    __shared__ int     s_n_new;
+
+    const int i   = threadIdx.x;
+    const bool on = i < n_ids;
+    const int32_t gen    = pub[GGML_MOE_CACHE_P_GEN];
+    const int32_t budget = db != nullptr ? pub[GGML_MOE_CACHE_P_BUDGET] : INT_MAX;
+
+    int32_t e = 0, s = n_slots;
+    if (on) {
+        e = ids[i];
+        s = slot_map[il*n_expert + e];
+        s_e[i] = e;
+        s_s[i] = s;
+        log_ids[i] = e;
+        if (s < n_slots) {
+            stamp[s] = gen;
+        }
+    }
+    __syncthreads();
+
+    // a miss is new if no earlier id has the same expert; its rank among the new misses decides fill or CPU
+    int first = i, rank = 0;
+    if (on && s >= n_slots) {
+        for (int j = 0; j < i; ++j) {
+            if (s_e[j] == e) {
+                first = j;
+                break;
+            }
+        }
+    }
+    const bool is_new = on && s >= n_slots && first == i;
+    if (on) {
+        s_new[i] = is_new;
+    }
+    __syncthreads();
+    if (is_new) {
+        for (int j = 0; j < i; ++j) {
+            rank += s_new[j];
+        }
+        if (rank < budget) {
+            s_fill[rank] = i;
+        }
+    }
+    if (i == n_ids - 1) {
+        s_n_new = rank + is_new;
+    }
+    __syncthreads();
+
+    // the fills in id order, as the serial version; the hits are stamped, so a victim is never an expert of this call
+    int n_fills = 0;
+    if (i == 0) {
+        n_fills = max(0, min(s_n_new, budget));
+        int32_t head = pub[GGML_MOE_CACHE_P_HEAD];
+        const int32_t n_victims = pub[GGML_MOE_CACHE_P_N_VICTIMS];
+        const int32_t * victims = pub + GGML_MOE_CACHE_P_VICTIMS;
+        for (int f = 0; f < n_fills; ++f) {
+            const int id = s_fill[f];
+            int32_t v = -1;
+            while (head < n_victims) {
+                const int32_t c = victims[head++];
+                if (stamp[c] != gen) {
+                    v = c;
+                    break;
+                }
+            }
+            for (int32_t c = 0; v < 0 && c < n_slots; ++c) {
+                if (stamp[c] != gen) {
+                    v = c;
+                }
+            }
+            if (v < 0) {
+                __trap();
+            }
+            if (key_of[v] >= 0) {
+                slot_map[key_of[v]] = n_slots;
+            }
+            const int32_t key = il*n_expert + s_e[id];
+            key_of[v]     = key;
+            slot_map[key] = v;
+            stamp[v]      = gen;
+            s_s[id]       = v;
+            fills[2*f + 0] = s_e[id];
+            fills[2*f + 1] = v;
+        }
+        pub[GGML_MOE_CACHE_P_HEAD] = head;
+    }
+    __syncthreads();
+
+    // a repeated miss takes the slot of the first; the new misses past the budget (and their repeats) go to the CPU
+    bool is_cpu = false;
+    if (on && s >= n_slots) {
+        s = s_s[first];
+        is_cpu = s >= n_slots;
+    }
+    if (on) {
+        s_cpu[i] = is_cpu;
+        s_s[i]   = s;
+        cpu[i]   = is_cpu;
+    }
+    __syncthreads();
+    if (on && is_cpu) {
+        int c = 0;
+        for (int j = 0; j < i; ++j) {
+            c += s_cpu[j];
+        }
+        db[GGML_MOE_CACHE_DB_POS + c]                = i;
+        db[GGML_MOE_CACHE_DB_EXPERT(max_ids) + c]    = e;
+        // the first slot of the token on the device, else any
+        const int n_used = n_ids/n_tokens;
+        const int i0 = i - i % n_used;
+        s = 0;
+        for (int j = i0; j < i0 + n_used; ++j) {
+            if (!s_cpu[j]) {
+                s = s_s[j];
+                break;
+            }
+        }
+    }
+    if (on) {
+        slots[i] = s;
+    }
+    if (i == n_ids - 1) {
+        int n_cpu = 0;
+        for (int j = 0; j < n_ids; ++j) {
+            n_cpu += s_cpu[j];
+        }
+        s_n_new = n_cpu; // reused: the count of CPU misses for the caller
+    }
+    if (i == 0) {
+        log[GGML_MOE_CACHE_L_N_IDS]   = n_ids;
+        log[GGML_MOE_CACHE_L_N_FILLS] = n_fills;
+        log[GGML_MOE_CACHE_L_GEN]     = gen;
+    }
+    __syncthreads();
+    const int n_cpu = s_n_new;
+    if (i == 0 && db != nullptr) {
+        db[GGML_MOE_CACHE_DB_N_CPU]    = n_cpu;
+        db[GGML_MOE_CACHE_DB_N_TOKENS] = n_tokens;
+    }
+    return n_cpu;
+}
+
+// thread 0 resolves the slots (or all threads, when there are few enough ids), then with a doorbell the block
+// publishes the misses left to the CPU with the expert input x and rings it
 static __global__ void moe_cache_resolve(const int32_t * ids, int32_t * slots, int32_t * state, const float * x,
                                          const int64_t x_nb1, const int n_embd, const int n_tokens, const int n_ids,
                                          const int il, const int n_expert, const int n_slots, const int off_slot_maps,
@@ -136,7 +298,13 @@ static __global__ void moe_cache_resolve(const int32_t * ids, int32_t * slots, i
 
     int32_t * db = x == nullptr ? nullptr : (int32_t *) moe_cache_u64(state + off_host + GGML_MOE_CACHE_H_DB);
     __shared__ int s_n_cpu;
-    if (threadIdx.x == 0) {
+    if (n_ids <= (int) blockDim.x) {
+        const int n_cpu = moe_cache_resolve_parallel(ids, slots, state, db, n_tokens, n_ids, il, n_expert, n_slots,
+                                                     off_slot_maps, off_pub, off_dev, off_log, max_ids);
+        if (threadIdx.x == 0) {
+            s_n_cpu = n_cpu;
+        }
+    } else if (threadIdx.x == 0) {
         s_n_cpu = moe_cache_resolve_serial(ids, slots, state, db, n_tokens, n_ids, il, n_expert, n_slots, off_slot_maps,
                                            off_pub, off_dev, off_log, max_ids);
     }
