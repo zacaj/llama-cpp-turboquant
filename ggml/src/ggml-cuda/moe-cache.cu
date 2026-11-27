@@ -14,6 +14,15 @@ static __device__ __forceinline__ void moe_cache_pause() {
 #endif
 }
 
+// with a doorbell, the bitmap of the keys a miss may cache (see GGML_MOE_CACHE_P_ADMIT), nullptr if any may
+static __device__ __forceinline__ const uint32_t * moe_cache_admit(const int32_t * pub, const int32_t * db) {
+    return db != nullptr && pub[GGML_MOE_CACHE_P_ADMIT] != 0 ? (const uint32_t *) (pub + pub[GGML_MOE_CACHE_P_ADMIT]) : nullptr;
+}
+
+static __device__ __forceinline__ bool moe_cache_admitted(const uint32_t * admit, const int32_t key) {
+    return admit == nullptr || ((admit[key >> 5] >> (key & 31)) & 1);
+}
+
 static __device__ __forceinline__ uint64_t moe_cache_u64(const int32_t * p) {
     return (uint64_t) (uint32_t) p[0] | ((uint64_t) (uint32_t) p[1] << 32);
 }
@@ -42,6 +51,7 @@ static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * sl
     int32_t budget = db != nullptr ? pub[GGML_MOE_CACHE_P_BUDGET] : INT_MAX;
     int32_t * db_pos    = db != nullptr ? db + GGML_MOE_CACHE_DB_POS : nullptr;
     int32_t * db_expert = db != nullptr ? db + GGML_MOE_CACHE_DB_EXPERT(max_ids) : nullptr;
+    const uint32_t * admit = moe_cache_admit(pub, db);
     int n_cpu = 0;
 
     // stamp the hits first, so that a miss does not evict an expert looked up later in this call
@@ -59,7 +69,7 @@ static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * sl
         log_ids[i] = e;
         int32_t s = slot_map[key];
         cpu[i] = 0;
-        if (s >= n_slots && budget <= 0) {
+        if (s >= n_slots && (budget <= 0 || !moe_cache_admitted(admit, key))) {
             db_pos[n_cpu]    = i;
             db_expert[n_cpu] = e;
             n_cpu++;
@@ -150,6 +160,7 @@ static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * 
     const bool on = i < n_ids;
     const int32_t gen    = pub[GGML_MOE_CACHE_P_GEN];
     const int32_t budget = db != nullptr ? pub[GGML_MOE_CACHE_P_BUDGET] : INT_MAX;
+    const uint32_t * admit = moe_cache_admit(pub, db);
 
     int32_t e = 0, s = n_slots;
     if (on) {
@@ -164,7 +175,7 @@ static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * 
     }
     __syncthreads();
 
-    // a miss is new if no earlier id has the same expert; its rank among the new misses decides fill or CPU
+    // a miss is new if no earlier id has the same expert; its rank among the new admitted misses decides fill or CPU
     int first = i, rank = 0;
     if (on && s >= n_slots) {
         for (int j = 0; j < i; ++j) {
@@ -174,18 +185,19 @@ static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * 
             }
         }
     }
-    const bool is_new = on && s >= n_slots && first == i;
+    const bool is_new = on && s >= n_slots && first == i && moe_cache_admitted(admit, il*n_expert + e);
     if (on) {
         s_new[i] = is_new;
     }
     __syncthreads();
-    if (is_new) {
+    // the last id counts all of them, new or not
+    if (is_new || i == n_ids - 1) {
         for (int j = 0; j < i; ++j) {
             rank += s_new[j];
         }
-        if (rank < budget) {
-            s_fill[rank] = i;
-        }
+    }
+    if (is_new && rank < budget) {
+        s_fill[rank] = i;
     }
     if (i == n_ids - 1) {
         s_n_new = rank + is_new;
