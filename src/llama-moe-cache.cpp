@@ -48,7 +48,8 @@ struct moe_cache_lru {
     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
     // the experts computed on the CPU read zero slots after the cached ones on the device
     std::vector<int32_t *> slot_map;
-    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
+    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty, reserved if a swap is filling it
+    static constexpr int32_t reserved = -2;
 
     // one LRU list per class, the head is the least recently used end
     std::vector<int32_t> prev;    // [n_slots] -1 at the ends
@@ -157,7 +158,7 @@ struct moe_cache_lru {
     // the least recently used slot of list c that this plan() does not select, -1 if none
     int32_t candidate(int c, int32_t il) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
+            if (key_of[s] != reserved && !is_selected(il, key_of[s])) {
                 return s;
             }
         }
@@ -304,7 +305,7 @@ struct moe_cache_lru {
     void eviction_order(std::vector<int32_t> & out, size_t n) const {
         out.clear();
         for (int32_t s = 0; s < n_slots && out.size() < n; ++s) {
-            if (key_of[s] < 0) {
+            if (key_of[s] == -1) {
                 out.push_back(s);
             }
         }
@@ -353,6 +354,32 @@ struct moe_cache_lru {
         return true;
     }
 
+    // a swap (see llama_moe_cache::impl::swaps): slot s gives up its expert and is reserved until the upload of key is done
+    void reserve(int32_t s) {
+        if (key_of[s] >= 0) {
+            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+        } else if (key_of[s] == -1) {
+            n_filled++;
+        }
+        key_of[s] = reserved;
+    }
+
+    // the slot holds key now, or is empty if a lookup cached key elsewhere meanwhile
+    void complete(int32_t s, int32_t key) {
+        GGML_ASSERT(key_of[s] == reserved);
+        if (slot_map[key_layer(key)][key_expert(key)] < n_slots) {
+            key_of[s] = -1;
+            n_filled--;
+            return;
+        }
+        key_of[s] = key;
+        slot_map[key_layer(key)][key_expert(key)] = s;
+        move(s, class_of(key));
+    }
+
+    // the experts the device lookups left to the CPU since the last swaps, at most once each
+    std::vector<int32_t> missed;
+
     // apply a lookup made on the device: the ids it looked up and the (expert, slot) fills it made, in order
     // the experts not cached after the fills were computed on the CPU, their number is n_cpu
     void replay(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, const int32_t * fills, int32_t n_fills,
@@ -389,6 +416,7 @@ struct moe_cache_lru {
         for (int32_t e : uniq) {
             if (slots[e] >= n_slots) {
                 n_cpu++;
+                missed.push_back(make_key(il, e));
                 continue;
             }
             move(slots[e], class_of(make_key(il, e)));
@@ -596,6 +624,9 @@ struct llama_moe_cache::impl {
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
         size_t buf_size = 0;
+
+        // a second backend of the device, for the uploads of the swaps: its own stream, so they overlap the graphs
+        ggml_backend_ptr upload;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -616,6 +647,8 @@ struct llama_moe_cache::impl {
         int32_t n_victims      = 0; // published per graph
         int32_t off_pub        = -1;
         int32_t off_dev        = -1;
+
+        std::vector<std::pair<int32_t, int32_t>> swapping; // (slot, key) of the swaps being uploaded
     };
 
     struct layer {
@@ -663,6 +696,15 @@ struct llama_moe_cache::impl {
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
     };
+
+    // LLAMA_MOE_CACHE_SWAPS: between graphs with device lookups, up to this many experts that the CPU computed are
+    // swapped into the slots evicted next, uploaded beside the next graph, if their CRF beats gain
+    // (LLAMA_MOE_CACHE_SWAP_GAIN) times the one of the slot; 0 = no swaps
+    int32_t n_swaps_max = 0;
+    float   swap_gain   = 1.5f;
+    size_t  n_swaps     = 0;
+    size_t  swap_bytes  = 0;
+    std::vector<int32_t> swap_cand;
 
     static constexpr int64_t max_batch = 32;
 
@@ -1096,6 +1138,12 @@ struct llama_moe_cache::impl {
         if (const char * env = getenv("LLAMA_MOE_CACHE_ADMIT_GAIN")) {
             admit_gain = std::max(0.0f, (float) atof(env));
         }
+        if (const char * env = getenv("LLAMA_MOE_CACHE_SWAPS")) {
+            n_swaps_max = std::max(0, atoi(env));
+        }
+        if (const char * env = getenv("LLAMA_MOE_CACHE_SWAP_GAIN")) {
+            swap_gain = std::max(0.0f, (float) atof(env));
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             device & d = devices[id];
@@ -1507,6 +1555,10 @@ struct llama_moe_cache::impl {
             }
             std::copy(g.lru.key_of.begin(), g.lru.key_of.end(), dv + GGML_MOE_CACHE_D_KEY_OF);
             std::fill(dv + GGML_MOE_CACHE_D_KEY_OF + g.n_slots, dv + GGML_MOE_CACHE_D_KEY_OF + 2*g.n_slots, 0); // stamps
+            // a slot being filled by a swap is stamped by the next graph, so that its lookups do not take it
+            for (const auto & sw : g.swapping) {
+                dv[GGML_MOE_CACHE_D_KEY_OF + g.n_slots + sw.first] = gen;
+            }
         }
         ggml_backend_tensor_set_async(devices[id].backend, ds.state, h, 0, ds.off_logs*sizeof(int32_t));
         ds.dirty = false;
@@ -1530,12 +1582,35 @@ struct llama_moe_cache::impl {
                 ggml_backend_synchronize(backend);
                 replay_logs(id);
             }
+            // the swaps of the last call: their uploads ran beside the last graph
+            if (devices[id].upload) {
+                ggml_backend_synchronize(devices[id].upload.get());
+                for (group & g : groups) {
+                    if (g.id != (int32_t) id || g.swapping.empty()) {
+                        continue;
+                    }
+                    for (const auto & sw : g.swapping) {
+                        g.lru.complete(sw.first, sw.second);
+                    }
+                    g.swapping.clear();
+                    ds.dirty = true;
+                }
+            }
         }
         gen++;
         for (size_t id = 0; id < dstates.size(); ++id) {
             dev_state & ds = dstates[id];
             if (ds.state == nullptr) {
                 continue;
+            }
+            for (group & g : groups) {
+                if (g.id != (int32_t) id) {
+                    continue;
+                }
+                if (n_swaps_max > 0 && g.max_tokens_dev > 0 && select_swaps(g)) {
+                    ds.dirty = true;
+                }
+                g.lru.missed.clear();
             }
             if (ds.dirty) {
                 upload_state(id);
@@ -1563,10 +1638,66 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set_async(devices[id].backend, ds.state, ds.host.data() + ds.off_pub, ds.off_pub*sizeof(int32_t),
                 ds.n_pub*sizeof(int32_t));
             ds.armed = true;
+            upload_swaps(id);
         }
         if (cpu_leader.joinable()) {
             cpu_gen.store(gen, std::memory_order_release);
             cpu_cv.notify_one();
+        }
+    }
+
+    // the most used experts the CPU computed since the last call, into the slots evicted next if their CRF beats
+    // swap_gain times the one of the slot; the slots are reserved until the uploads are done (the next call)
+    bool select_swaps(group & g) {
+        moe_cache_lru & L = g.lru;
+        swap_cand.clear();
+        for (int32_t key : L.missed) {
+            if (L.slot_map[L.key_layer(key)][L.key_expert(key)] >= L.n_slots) {
+                swap_cand.push_back(key);
+            }
+        }
+        L.missed.clear();
+        std::sort(swap_cand.begin(), swap_cand.end());
+        swap_cand.erase(std::unique(swap_cand.begin(), swap_cand.end()), swap_cand.end());
+        auto crf = [&](int32_t key) { return L.last_use[key] < 0 ? 0.0f : L.decayed_crf(L.key_layer(key), key); };
+        std::stable_sort(swap_cand.begin(), swap_cand.end(), [&](int32_t a, int32_t b) { return crf(a) > crf(b); });
+        if ((int32_t) swap_cand.size() > n_swaps_max) {
+            swap_cand.resize(n_swaps_max);
+        }
+        L.eviction_order(order, swap_cand.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            const int32_t v    = order[i];
+            const int32_t vkey = L.key_of[v];
+            if (!(crf(swap_cand[i]) > swap_gain*(vkey >= 0 ? crf(vkey) : 0.0f))) {
+                break;
+            }
+            L.reserve(v);
+            g.swapping.push_back({ v, swap_cand[i] });
+        }
+        return !g.swapping.empty();
+    }
+
+    void upload_swaps(size_t id) {
+        device & d = devices[id];
+        for (group & g : groups) {
+            if (g.id != (int32_t) id || g.swapping.empty()) {
+                continue;
+            }
+            if (!d.upload) {
+                d.upload.reset(ggml_backend_dev_init(ggml_backend_get_device(d.backend), nullptr));
+                GGML_ASSERT(d.upload && "MoE cache: cannot create the upload backend");
+            }
+            for (const auto & sw : g.swapping) {
+                const layer & l = layers[g.lru.key_layer(sw.second)];
+                const int32_t e = g.lru.key_expert(sw.second);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const size_t sz = w->nb[2];
+                    ggml_backend_tensor_set_async(d.upload.get(), g.banks[ip], (const uint8_t *) w->data + e*sz, sw.first*sz, sz);
+                    swap_bytes += sz;
+                }
+                n_swaps++;
+            }
         }
     }
 
@@ -1690,6 +1821,11 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        for (device & d : devices) {
+            if (d.upload) {
+                ggml_backend_synchronize(d.upload.get());
+            }
+        }
         stop_cpu_misses();
         log_stats();
         if (trace != nullptr) {
@@ -1903,6 +2039,9 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        if (n_swaps > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: swaps: %zu experts swapped in beside the graphs, %.2f MiB\n", n_swaps, swap_bytes/1024.0/1024.0);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
