@@ -2613,7 +2613,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             plain(up_exps) && plain(gate_exps) && plain(down_exps) && plain(gate_up_exps);
         cache = moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, cur, cpu_ok },
             selected_experts);
+        if (moe_overlap != nullptr && cache.slots != nullptr) {
+            ggml_build_forward_expand(gf, cache.slots);
+            ggml_build_forward_expand(gf, moe_overlap);
+        }
     }
+    moe_overlap = nullptr;
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

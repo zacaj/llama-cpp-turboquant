@@ -1169,6 +1169,10 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // set by a model before build_moe_ffn: work independent of the routed experts (e.g. the shared expert) that the next
+    // MoE cache lookup orders right after itself, so that the GPU runs it while the CPU computes the misses; consumed by it
+    mutable ggml_tensor * moe_overlap = nullptr;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
