@@ -3385,8 +3385,17 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// the first node and the shape of the graph: graphs of different batch sizes often share their first node (e.g. the
+// verify batches of speculative decoding), one key for all of them would reset the warmup at every size change
+// the key only names a cached graph, its properties are still checked, so a collision costs a capture, not correctness
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    const ggml_tensor * n0 = cgraph->nodes[0];
+    uint64_t h = (uint64_t) (uintptr_t) n0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        h = (h ^ (uint64_t) n0->ne[i]) * 0x100000001b3ull;
+    }
+    h = (h ^ (uint64_t) cgraph->n_nodes) * 0x100000001b3ull;
+    return (const void *) (uintptr_t) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
