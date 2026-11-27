@@ -25,6 +25,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
+
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -426,6 +431,45 @@ static int64_t moe_cache_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// pins the calling thread to one cpu, -1 leaves it unpinned
+static void moe_cache_pin_thread(int cpu) {
+#ifdef __linux__
+    if (cpu >= 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+#else
+    (void) cpu;
+#endif
+}
+
+// cpus of a list such as "0-7,12"
+static std::vector<int> moe_cache_parse_cpus(const char * s) {
+    std::vector<int> cpus;
+    while (s && *s) {
+        char * end;
+        const long a = strtol(s, &end, 10);
+        if (end == s) {
+            break;
+        }
+        long b = a;
+        s = end;
+        if (*s == '-') {
+            b = strtol(s + 1, &end, 10);
+            s = end;
+        }
+        for (long c = a; c <= b; ++c) {
+            cpus.push_back((int) c);
+        }
+        if (*s == ',') {
+            ++s;
+        }
+    }
+    return cpus;
+}
+
 // helpers for the thread that answers the doorbells: run(n, fn) runs fn(0..n-1) on the calling thread and the helpers
 // a task is claimed with a CAS on (epoch, index), so that a helper late from the last run never takes a task of this one
 struct moe_cache_cpu_pool {
@@ -446,9 +490,11 @@ struct moe_cache_cpu_pool {
 
     static constexpr int64_t spin_us = 2000; // helpers spin this long after a run, then sleep until the next one
 
-    explicit moe_cache_cpu_pool(int n_helpers) {
+    // helper i runs on cpus[i] if there is one
+    moe_cache_cpu_pool(int n_helpers, const std::vector<int> & cpus) {
         for (int i = 0; i < n_helpers; ++i) {
-            threads.emplace_back([this]() { helper(); });
+            const int cpu = i < (int) cpus.size() ? cpus[i] : -1;
+            threads.emplace_back([this, cpu]() { moe_cache_pin_thread(cpu); helper(); });
         }
     }
 
@@ -1229,8 +1275,14 @@ struct llama_moe_cache::impl {
         const size_t xq_max = ggml_row_size(GGML_TYPE_F32, n_embd); // at least the size of any quantized row
         const size_t aq_max = ggml_row_size(GGML_TYPE_F32, max_ff);
         cpu_scratch.resize(2*max_tokens*xq_max + max_ids_all*(2*max_ff*sizeof(float) + aq_max) + 256);
-        cpu_pool.reset(new moe_cache_cpu_pool(n_threads - 1));
-        cpu_leader = std::thread([this]() { cpu_leader_loop(); });
+        // LLAMA_MOE_CACHE_CPU_PIN: cpus of the leader and the helpers, in order
+        std::vector<int> cpus = moe_cache_parse_cpus(getenv("LLAMA_MOE_CACHE_CPU_PIN"));
+        const int leader_cpu = cpus.empty() ? -1 : cpus[0];
+        if (!cpus.empty()) {
+            cpus.erase(cpus.begin());
+        }
+        cpu_pool.reset(new moe_cache_cpu_pool(n_threads - 1, cpus));
+        cpu_leader = std::thread([this, leader_cpu]() { moe_cache_pin_thread(leader_cpu); cpu_leader_loop(); });
         LLAMA_LOG_INFO("%s: MoE cache misses of %zu layers computed on the CPU with %d threads, %d misses cached per layer, doorbells = %.2f MiB\n",
             __func__, cpu_layers.size(), n_threads, cpu_budget, [&]() { size_t b = 0; for (auto & d : db_bufs) { b += ggml_backend_buffer_get_size(d.get()); } return b; }()/1024.0/1024.0);
     }
