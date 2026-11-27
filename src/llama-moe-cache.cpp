@@ -336,6 +336,22 @@ struct moe_cache_lru {
         }
     }
 
+    // the keys a miss may cache: their CRF with this use beats gain times the one of the first victim (any key if it is
+    // empty), so that an expert used once does not evict one used often; returns false if any key may
+    bool admitted(std::vector<uint32_t> & bits, int32_t victim, float gain) const {
+        if (victim < 0 || key_of[victim] < 0) {
+            return false;
+        }
+        const int32_t vkey = key_of[victim];
+        const float   min  = gain*decayed_crf(key_layer(vkey), vkey);
+        std::fill(bits.begin(), bits.end(), 0u);
+        for (int32_t key = 0; key < (int32_t) crf.size(); ++key) {
+            const bool ok = (last_use[key] < 0 ? 0.0f : decayed_crf(key_layer(key), key)) + 1.0f > min;
+            bits[key >> 5] |= (uint32_t) ok << (key & 31);
+        }
+        return true;
+    }
+
     // apply a lookup made on the device: the ids it looked up and the (expert, slot) fills it made, in order
     // the experts not cached after the fills were computed on the CPU, their number is n_cpu
     void replay(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, const int32_t * fills, int32_t n_fills,
@@ -681,6 +697,10 @@ struct llama_moe_cache::impl {
     std::vector<cpu_layer> cpu_layers;
     std::vector<int32_t>   cpu_layer_of; // per layer, the index in cpu_layers, -1 if none
     int32_t cpu_budget = 0;
+    // LLAMA_MOE_CACHE_ADMIT_GAIN: a miss of a layer with a doorbell is cached only if its CRF beats this times the one
+    // of the slot it would evict (see moe_cache_lru::admitted), 0 = any miss within the budget
+    float   admit_gain = 0.0f;
+    std::vector<uint32_t> admit_bits;
     int32_t n_embd     = 0;
     const ggml_type_traits_cpu * (*cpu_traits)(ggml_type) = nullptr;
     std::unique_ptr<moe_cache_cpu_pool> cpu_pool;
@@ -980,6 +1000,9 @@ struct llama_moe_cache::impl {
         n_expert_model = (int32_t) model.hparams.n_expert;
         const int32_t n_layer = (int32_t) layers.size();
         dstates.resize(devices.size());
+        if (const char * env = getenv("LLAMA_MOE_CACHE_ADMIT_GAIN")) {
+            admit_gain = std::max(0.0f, (float) atof(env));
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             device & d = devices[id];
@@ -1027,6 +1050,9 @@ struct llama_moe_cache::impl {
                 if (g.id == (int32_t) id && g.max_tokens_dev > 0) {
                     g.off_pub = cur;
                     cur += GGML_MOE_CACHE_P_VICTIMS + g.n_victims;
+                    if (admit_gain > 0.0f) {
+                        cur += (n_layer*n_expert_model + 31)/32;
+                    }
                 }
             }
             ds.n_pub = cur - ds.off_pub;
@@ -1431,6 +1457,14 @@ struct llama_moe_cache::impl {
                 p[GGML_MOE_CACHE_P_N_VICTIMS] = (int32_t) order.size();
                 p[GGML_MOE_CACHE_P_GEN]       = gen;
                 p[GGML_MOE_CACHE_P_BUDGET]    = cpu_budget;
+                p[GGML_MOE_CACHE_P_ADMIT]     = 0;
+                if (admit_gain > 0.0f && cpu_budget > 0 && !order.empty()) {
+                    admit_bits.resize((g.lru.crf.size() + 31)/32);
+                    if (g.lru.admitted(admit_bits, order[0], admit_gain)) {
+                        p[GGML_MOE_CACHE_P_ADMIT] = GGML_MOE_CACHE_P_VICTIMS + g.n_victims;
+                        std::copy(admit_bits.begin(), admit_bits.end(), (uint32_t *) p + p[GGML_MOE_CACHE_P_ADMIT]);
+                    }
+                }
                 std::copy(order.begin(), order.end(), p + GGML_MOE_CACHE_P_VICTIMS);
             }
             ggml_backend_tensor_set_async(devices[id].backend, ds.state, ds.host.data() + ds.off_pub, ds.off_pub*sizeof(int32_t),
