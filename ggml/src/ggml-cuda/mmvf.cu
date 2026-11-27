@@ -528,6 +528,11 @@ void launch_mul_mat_vec_f_cuda(
         }
     }
 
+    // RDNA: short rows (each thread of a big block would load only a pair or two) are faster with one warp per row and no
+    // block reduction, as long as there are enough rows to fill the device (e.g. 10240x320: 25 -> 10 us)
+    if (GGML_CUDA_CC_IS_RDNA(ggml_cuda_info().devices[device].cc) && ncols <= 1024 && nrows*nchannels_dst*nsamples_or_ntokens >= 4096) {
+        block_size_best = warp_size;
+    }
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
