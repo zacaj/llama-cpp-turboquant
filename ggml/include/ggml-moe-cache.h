@@ -13,6 +13,9 @@
 //              [GGML_MOE_CACHE_P_GEN]       stamp of this graph, a slot stamped with it is not evicted
 //              [GGML_MOE_CACHE_P_BUDGET]    misses each layer may cache, the others are computed on the CPU
 //                                           (layers with a doorbell only)
+//              [GGML_MOE_CACHE_P_ADMIT]     0, or the offset from P_HEAD of a bitmap of the keys a miss may cache (bit
+//                                           key%32 of word key/32), the other misses are computed on the CPU (layers
+//                                           with a doorbell only)
 //              [GGML_MOE_CACHE_P_VICTIMS..] the slots in eviction order
 // group, kept on the device:
 //              [GGML_MOE_CACHE_D_N_TENSORS] expert tensors
@@ -40,7 +43,8 @@
 #define GGML_MOE_CACHE_P_N_VICTIMS 1
 #define GGML_MOE_CACHE_P_GEN       2
 #define GGML_MOE_CACHE_P_BUDGET    3
-#define GGML_MOE_CACHE_P_VICTIMS   4
+#define GGML_MOE_CACHE_P_ADMIT     4
+#define GGML_MOE_CACHE_P_VICTIMS   5
 
 #define GGML_MOE_CACHE_D_N_TENSORS 0
 #define GGML_MOE_CACHE_D_BYTES     4
