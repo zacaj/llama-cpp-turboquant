@@ -699,7 +699,8 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_SWAPS: between graphs with device lookups, up to this many experts that the CPU computed are
     // swapped into the slots evicted next, uploaded beside the next graph, if their CRF beats gain
-    // (LLAMA_MOE_CACHE_SWAP_GAIN) times the one of the slot; 0 = no swaps
+    // (LLAMA_MOE_CACHE_SWAP_GAIN) times the one of the slot; 0 = no swaps (default 256 with the CPU misses, which then cache none
+    // in the graph: LLAMA_MOE_CACHE_ADMIT 0)
     int32_t n_swaps_max = 0;
     float   swap_gain   = 1.5f;
     size_t  n_swaps     = 0;
@@ -1261,7 +1262,12 @@ struct llama_moe_cache::impl {
         if (n_threads == 0) {
             return;
         }
-        cpu_budget = 1;
+        // the CPU misses are swapped into the cache beside the graphs, unless LLAMA_MOE_CACHE_SWAPS says otherwise, and
+        // then the lookups cache none themselves (each such upload is waited for by the layer)
+        if (getenv("LLAMA_MOE_CACHE_SWAPS") == nullptr) {
+            n_swaps_max = 256;
+        }
+        cpu_budget = n_swaps_max > 0 ? 0 : 1;
         if (const char * env = getenv("LLAMA_MOE_CACHE_ADMIT")) {
             cpu_budget = std::max(0, atoi(env));
         }
@@ -1357,8 +1363,8 @@ struct llama_moe_cache::impl {
         }
         cpu_pool.reset(new moe_cache_cpu_pool(n_threads - 1, cpus));
         cpu_leader = std::thread([this, leader_cpu]() { moe_cache_pin_thread(leader_cpu); cpu_leader_loop(); });
-        LLAMA_LOG_INFO("%s: MoE cache misses of %zu layers computed on the CPU with %d threads, %d misses cached per layer, doorbells = %.2f MiB\n",
-            __func__, cpu_layers.size(), n_threads, cpu_budget, [&]() { size_t b = 0; for (auto & d : db_bufs) { b += ggml_backend_buffer_get_size(d.get()); } return b; }()/1024.0/1024.0);
+        LLAMA_LOG_INFO("%s: MoE cache misses of %zu layers computed on the CPU with %d threads, %d misses cached per layer, %d swaps per graph, doorbells = %.2f MiB\n",
+            __func__, cpu_layers.size(), n_threads, cpu_budget, n_swaps_max, [&]() { size_t b = 0; for (auto & d : db_bufs) { b += ggml_backend_buffer_get_size(d.get()); } return b; }()/1024.0/1024.0);
     }
 
     int64_t cpu_t[7] = {};  // doorbells with misses, unused, us of: quantize, gate/up, act, down; rows computed
