@@ -31,7 +31,12 @@ static __device__ __forceinline__ uint64_t moe_cache_u64(const int32_t * p) {
 // holds and records the fill; a repeated miss of the same expert is then a hit
 // with a doorbell (db), the misses of the layer past the budget are left to the CPU and flagged in the log; their slots
 // are those of another expert of the token (the kernels have no skipped slots), the merge replaces the rows; returns their number
-static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * slots, int32_t * state, int32_t * db,
+// the i-th of the flattened ids, a view of rows of ids_ne0 with a stride of ids_s1 elements (the top-k of the argsort)
+static __device__ __forceinline__ int32_t moe_cache_id(const int32_t * ids, const int i, const int ids_ne0, const int ids_s1) {
+    return ids[(i/ids_ne0)*ids_s1 + i%ids_ne0];
+}
+
+static __device__ int moe_cache_resolve_serial(const int32_t * ids, const int ids_ne0, const int ids_s1, int32_t * slots, int32_t * state, int32_t * db,
                                                const int n_tokens, const int n_ids, const int il, const int n_expert,
                                                const int n_slots, const int off_slot_maps, const int off_pub,
                                                const int off_dev, const int off_log, const int max_ids) {
@@ -56,7 +61,7 @@ static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * sl
 
     // stamp the hits first, so that a miss does not evict an expert looked up later in this call
     for (int i = 0; i < n_ids; ++i) {
-        const int32_t s = slot_map[il*n_expert + ids[i]];
+        const int32_t s = slot_map[il*n_expert + moe_cache_id(ids, i, ids_ne0, ids_s1)];
         if (s < n_slots) {
             stamp[s] = gen;
         }
@@ -64,7 +69,7 @@ static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * sl
 
     int n_fills = 0;
     for (int i = 0; i < n_ids; ++i) {
-        const int32_t e   = ids[i];
+        const int32_t e   = moe_cache_id(ids, i, ids_ne0, ids_s1);
         const int32_t key = il*n_expert + e;
         log_ids[i] = e;
         int32_t s = slot_map[key];
@@ -136,7 +141,7 @@ static __device__ int moe_cache_resolve_serial(const int32_t * ids, int32_t * sl
 
 // the same as moe_cache_resolve_serial with a thread per id (n_ids <= blockDim.x): the lookups, the hit stamps and
 // the miss ranks are parallel, only the victims of the fills (at most the budget) are taken serially by thread 0
-static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * slots, int32_t * state, int32_t * db,
+static __device__ int moe_cache_resolve_parallel(const int32_t * ids, const int ids_ne0, const int ids_s1, int32_t * slots, int32_t * state, int32_t * db,
                                                  const int n_tokens, const int n_ids, const int il, const int n_expert,
                                                  const int n_slots, const int off_slot_maps, const int off_pub,
                                                  const int off_dev, const int off_log, const int max_ids) {
@@ -164,7 +169,7 @@ static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * 
 
     int32_t e = 0, s = n_slots;
     if (on) {
-        e = ids[i];
+        e = moe_cache_id(ids, i, ids_ne0, ids_s1);
         s = slot_map[il*n_expert + e];
         s_e[i] = e;
         s_s[i] = s;
@@ -300,7 +305,7 @@ static __device__ int moe_cache_resolve_parallel(const int32_t * ids, int32_t * 
 
 // thread 0 resolves the slots (or all threads, when there are few enough ids), then with a doorbell the block
 // publishes the misses left to the CPU with the expert input x and rings it
-static __global__ void moe_cache_resolve(const int32_t * ids, int32_t * slots, int32_t * state, const float * x,
+static __global__ void moe_cache_resolve(const int32_t * ids, const int ids_ne0, const int ids_s1, int32_t * slots, int32_t * state, const float * x,
                                          const int64_t x_nb1, const int n_embd, const int n_tokens, const int n_ids,
                                          const int il, const int n_expert, const int n_slots, const int off_slot_maps,
                                          const int off_pub, const int off_dev, const int off_host, const int off_log,
@@ -311,13 +316,13 @@ static __global__ void moe_cache_resolve(const int32_t * ids, int32_t * slots, i
     int32_t * db = x == nullptr ? nullptr : (int32_t *) moe_cache_u64(state + off_host + GGML_MOE_CACHE_H_DB);
     __shared__ int s_n_cpu;
     if (n_ids <= (int) blockDim.x) {
-        const int n_cpu = moe_cache_resolve_parallel(ids, slots, state, db, n_tokens, n_ids, il, n_expert, n_slots,
+        const int n_cpu = moe_cache_resolve_parallel(ids, ids_ne0, ids_s1, slots, state, db, n_tokens, n_ids, il, n_expert, n_slots,
                                                      off_slot_maps, off_pub, off_dev, off_log, max_ids);
         if (threadIdx.x == 0) {
             s_n_cpu = n_cpu;
         }
     } else if (threadIdx.x == 0) {
-        s_n_cpu = moe_cache_resolve_serial(ids, slots, state, db, n_tokens, n_ids, il, n_expert, n_slots, off_slot_maps,
+        s_n_cpu = moe_cache_resolve_serial(ids, ids_ne0, ids_s1, slots, state, db, n_tokens, n_ids, il, n_expert, n_slots, off_slot_maps,
                                            off_pub, off_dev, off_log, max_ids);
     }
     if (db == nullptr) {
@@ -376,7 +381,8 @@ void ggml_cuda_op_moe_cache_lookup(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * x     = dst->src[2];
     const int32_t * p = (const int32_t *) dst->op_params;
 
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && dst->type == GGML_TYPE_I32);
+    // the ids are rows (dim 0 contiguous, dims 2-3 flat), the top-k view of the argsort needs no copy
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[2]*ids->ne[3] == 1 && dst->type == GGML_TYPE_I32);
     const int n_ids = (int) ggml_nelements(ids);
     GGML_ASSERT(n_ids <= p[GGML_MOE_CACHE_MAX_IDS]);
     GGML_ASSERT(x == nullptr || (x->type == GGML_TYPE_F32 && x->nb[1] % 16 == 0 && (uintptr_t) x->data % 16 == 0 &&
@@ -386,7 +392,8 @@ void ggml_cuda_op_moe_cache_lookup(ggml_backend_cuda_context & ctx, ggml_tensor 
     int32_t * st = (int32_t *) state->data;
 
     const ggml_cuda_kernel_launch_params resolve_params(dim3(1, 1, 1), dim3(MOE_CACHE_RESOLVE_THREADS, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(moe_cache_resolve, resolve_params, (const int32_t *) ids->data, (int32_t *) dst->data, st,
+    ggml_cuda_kernel_launch(moe_cache_resolve, resolve_params, (const int32_t *) ids->data, (int) ids->ne[0],
+        (int) (ids->nb[1]/sizeof(int32_t)), (int32_t *) dst->data, st,
         x ? (const float *) x->data : nullptr, x ? (int64_t) x->nb[1] : (int64_t) 0, x ? (int) x->ne[0] : 0,
         x ? (int) x->ne[1] : 0, n_ids, p[GGML_MOE_CACHE_IL], p[GGML_MOE_CACHE_N_EXPERT], p[GGML_MOE_CACHE_N_SLOTS],
         p[GGML_MOE_CACHE_OFF_SLOT_MAPS], p[GGML_MOE_CACHE_OFF_PUB], p[GGML_MOE_CACHE_OFF_DEV],
