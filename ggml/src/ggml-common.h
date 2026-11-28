@@ -202,6 +202,16 @@ static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 b
 // 128 weights = 64 steps of 2 weights.  qs is a circular LSB-first stream of 64*K bits; step t's 15-bit state is
 // the window at bit (63 - t)*K.  Weights 2t, 2t+1 = d * tq_lut_f16[2p], tq_lut_f16[2p+1] with
 // p = ((state & 0x7fff) * 0x9e3779b1) >> 21  (the first point of the TQ2_T "Hyb" codebook).
+// TQ2_T: Agention "Gyro-M" trellis (QTIP-style bitshift trellis, L=16 K=8 V=4), ggml id 144, from agentionai/llama.cpp.
+// 128 weights = 32 steps of 4.  Step t's 16-bit state is s = qs[(t+31) % 32] << 8 | qs[t] (tail-biting), and with
+// x = (s & 0x7fff) * 0x9e3779b1 its weights 4t..4t+3 are d * the codebook points p0 = x >> 21, p1 = (x >> 10) & 2047.
+#define QK_TQ2_T 128
+typedef struct {
+    ggml_half d;
+    uint8_t   qs[QK_TQ2_T/4]; // one trellis byte per 4 weights
+} block_tq2_t;
+static_assert(sizeof(block_tq2_t) == 34, "wrong tq2_t block size/padding");
+
 #define QK_TQP 128
 #define TQ_STATE_MASK 0x7fffu
 typedef struct {

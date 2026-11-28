@@ -260,8 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        // 144..146 are agentionai's TQ2_T / TQK6 / TQK7 (not ported); 147..150 their Gyro-L pair trellis
-        // (ids must match agentionai/llama.cpp and Strata so their GGUFs load).
+        // 144..150 are agentionai's trellis types (ids must match agentionai/llama.cpp and Strata so their GGUFs load):
+        // TQ2_T (Gyro-M), TQK6 / TQK7 (145, 146, not ported), TQP5..8 (Gyro-L pair trellis)
+        GGML_TYPE_TQ2_T   = 144, // trellis, L=16 K=8 V=4: 2.125 bpw, group 128
         GGML_TYPE_TQP5    = 147, // pair trellis, K=5: 2.625 bpw, group 128
         GGML_TYPE_TQP6    = 148, // pair trellis, K=6: 3.125 bpw
         GGML_TYPE_TQP7    = 149, // pair trellis, K=7: 3.625 bpw
