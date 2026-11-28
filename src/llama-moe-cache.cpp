@@ -1987,11 +1987,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
     }
 
-    ggml_tensor * ids = selected_experts;
-    if (!ggml_is_contiguous(ids)) {
-        ids = ggml_cont(ctx0, ids);
-    }
-    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+    // the host lookup reads flat ids, made on first use (the device lookup reads the top-k view as it is)
+    ggml_tensor * ids = nullptr;
+    const auto flat_ids = [&]() {
+        if (ids == nullptr) {
+            ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+            ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+        }
+        return ids;
+    };
 
     // small ubatches look up their experts on the device: no split and no host round trip
     if (cpu_map == nullptr) {
@@ -1999,7 +2003,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_tensor * x = layer.cpu_ok && pimpl->has_doorbell(il) && layer.input != nullptr && layer.input->type == GGML_TYPE_F32 &&
             layer.input->ne[0] == pimpl->n_embd && layer.input->ne[1] == selected_experts->ne[1] &&
             ggml_nelements(layer.input) == layer.input->ne[0]*layer.input->ne[1] && layer.input->nb[1] % 16 == 0 ? layer.input : nullptr;
-        if (ggml_tensor * slots = pimpl->build_device_lookup(ctx0, il, ids, selected_experts->ne[1], x)) {
+        if (ggml_tensor * slots = pimpl->build_device_lookup(ctx0, il, selected_experts, selected_experts->ne[1], x)) {
             ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
             g.cb(slots, "ffn_moe_slots", il);
             ggml_build_forward_expand(g.gf, slots);
@@ -2011,7 +2015,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
+    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, flat_ids()); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
         return {};
     }
@@ -2024,7 +2028,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // the misses computed from the host experts, read after the lookup has picked them
     ggml_tensor * cpu_ids = nullptr;
     if (cpu_map != nullptr) {
-        cpu_ids = ggml_get_rows(ctx0, cpu_map, ids); // [1, n_expert_used*n_tokens]
+        cpu_ids = ggml_get_rows(ctx0, cpu_map, flat_ids()); // [1, n_expert_used*n_tokens]
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 

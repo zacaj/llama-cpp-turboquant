@@ -6699,7 +6699,8 @@ struct ggml_tensor * ggml_moe_cache_lookup(
         struct ggml_tensor  * state,
         struct ggml_tensor  * x,
         const int32_t       * params) {
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    // rows of ids, dim 1 may be strided (the top-k view of an argsort)
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[2] == 1 && ids->ne[3] == 1);
     GGML_ASSERT(state->type == GGML_TYPE_I32 && ggml_is_contiguous(state));
     GGML_ASSERT(ggml_nelements(ids) <= params[GGML_MOE_CACHE_MAX_IDS]);
     GGML_ASSERT(x == NULL || (x->type == GGML_TYPE_F32 && x->ne[0] % 4 == 0 && x->nb[0] == sizeof(float) &&
