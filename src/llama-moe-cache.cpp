@@ -704,6 +704,7 @@ struct llama_moe_cache::impl {
     int32_t n_swaps_max = 0;
     float   swap_gain   = 1.5f;
     size_t  n_swaps     = 0;
+    size_t  n_graphs    = 0; // graphs with device lookups
     size_t  swap_bytes  = 0;
     std::vector<int32_t> swap_cand;
 
@@ -1604,6 +1605,7 @@ struct llama_moe_cache::impl {
             }
         }
         gen++;
+        n_graphs++;
         for (size_t id = 0; id < dstates.size(); ++id) {
             dev_state & ds = dstates[id];
             if (ds.state == nullptr) {
@@ -2046,7 +2048,7 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (n_swaps > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: swaps: %zu experts swapped in beside the graphs, %.2f MiB\n", n_swaps, swap_bytes/1024.0/1024.0);
+            LLAMA_LOG_INFO("llama_moe_cache: swaps: %zu experts swapped in beside %zu graphs, %.2f MiB\n", n_swaps, n_graphs, swap_bytes/1024.0/1024.0);
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
