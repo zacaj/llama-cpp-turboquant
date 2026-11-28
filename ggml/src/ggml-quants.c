@@ -2422,6 +2422,27 @@ void ggml_tqp_codebook(float * out) {
     }
 }
 
+// TQ2_T (Agention trellis, decode only); must match agentionai's dequantize_row_tq2_t
+void dequantize_row_tq2_t(const block_tq2_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ2_T == 0);
+    const int64_t nb     = k / QK_TQ2_T;
+    const int     nsteps = QK_TQ2_T/4;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t s  = ((uint32_t) qs[(t + nsteps - 1) % nsteps] << 8) | qs[t];
+            const uint32_t h  = (s & TQ_STATE_MASK) * 0x9e3779b1u;
+            const uint32_t p0 = h >> 21;
+            const uint32_t p1 = (h >> 10) & 2047u;
+            *y++ = d * GGML_FP16_TO_FP32(tq_lut_f16[2*p0 + 0]);
+            *y++ = d * GGML_FP16_TO_FP32(tq_lut_f16[2*p0 + 1]);
+            *y++ = d * GGML_FP16_TO_FP32(tq_lut_f16[2*p1 + 0]);
+            *y++ = d * GGML_FP16_TO_FP32(tq_lut_f16[2*p1 + 1]);
+        }
+    }
+}
+
 void dequantize_row_tqp5(const block_tqp5 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     dequantize_row_tqp_impl((const uint8_t *) x, y, k, 5);
 }
@@ -5865,6 +5886,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQP7:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp7, data, nb);
+            } break;
+        case GGML_TYPE_TQ2_T:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_t, data, nb);
             } break;
         case GGML_TYPE_TQP8:
             {
