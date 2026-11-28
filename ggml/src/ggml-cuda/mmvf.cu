@@ -1010,6 +1010,10 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, 
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
                 }
                 if (bf16_mma_hardware_available(cc)) {
+                    // RDNA3 WMMA tiles waste most of their width on skinny batches: MMVF stays faster up to 8 columns
+                    if (GGML_CUDA_CC_IS_RDNA3(cc)) {
+                        return ne11 <= MMVF_MAX_BATCH_SIZE;
+                    }
                     return ne11 <= 3;
                 }
                 return ne11 <= MMVF_MAX_BATCH_SIZE;
