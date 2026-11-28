@@ -1488,6 +1488,27 @@ static void tqp_pt_init(void) {
     tqp_pt_ready = 1;
 }
 
+#if defined(__AVX2__)
+// the int32 sums of 16 int16 weight pairs (one int32 each, as in tqp_pt_i16) against the 32 activations of a Q8_0 block
+static inline __attribute__((always_inline)) __m256i tq_dot16_q8_0(const int32_t * w, const block_q8_0 * yb) {
+    __m128i a0 = _mm_cvtsi32_si128(w[0]);
+    a0 = _mm_insert_epi32(a0, w[1], 1); a0 = _mm_insert_epi32(a0, w[2], 2); a0 = _mm_insert_epi32(a0, w[3], 3);
+    __m128i a1 = _mm_cvtsi32_si128(w[4]);
+    a1 = _mm_insert_epi32(a1, w[5], 1); a1 = _mm_insert_epi32(a1, w[6], 2); a1 = _mm_insert_epi32(a1, w[7], 3);
+    __m128i a2 = _mm_cvtsi32_si128(w[8]);
+    a2 = _mm_insert_epi32(a2, w[9], 1); a2 = _mm_insert_epi32(a2, w[10], 2); a2 = _mm_insert_epi32(a2, w[11], 3);
+    __m128i a3 = _mm_cvtsi32_si128(w[12]);
+    a3 = _mm_insert_epi32(a3, w[13], 1); a3 = _mm_insert_epi32(a3, w[14], 2); a3 = _mm_insert_epi32(a3, w[15], 3);
+    const __m256i w0 = _mm256_set_m128i(a1, a0);
+    const __m256i w1 = _mm256_set_m128i(a3, a2);
+
+    const __m256i q  = _mm256_loadu_si256((const __m256i *) yb->qs);
+    const __m256i q0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q));
+    const __m256i q1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q, 1));
+    return _mm256_add_epi32(_mm256_madd_epi16(w0, q0), _mm256_madd_epi16(w1, q1));
+}
+#endif
+
 static inline __attribute__((always_inline)) void ggml_vec_dot_tqp_q8_0_impl(const int K, const int n, float * GGML_RESTRICT s,
                                               const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
     assert(n % QK_TQP == 0);
@@ -1528,21 +1549,7 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_tqp_q8_0_impl(con
                 const uint32_t st = (uint32_t) (v >> (off & 7)) & TQ_STATE_MASK;
                 w[j] = tqp_pt_i16[(st * 0x9e3779b1u) >> 21];
             }
-            __m128i a0 = _mm_cvtsi32_si128(w[0]);
-            a0 = _mm_insert_epi32(a0, w[1], 1); a0 = _mm_insert_epi32(a0, w[2], 2); a0 = _mm_insert_epi32(a0, w[3], 3);
-            __m128i a1 = _mm_cvtsi32_si128(w[4]);
-            a1 = _mm_insert_epi32(a1, w[5], 1); a1 = _mm_insert_epi32(a1, w[6], 2); a1 = _mm_insert_epi32(a1, w[7], 3);
-            __m128i a2 = _mm_cvtsi32_si128(w[8]);
-            a2 = _mm_insert_epi32(a2, w[9], 1); a2 = _mm_insert_epi32(a2, w[10], 2); a2 = _mm_insert_epi32(a2, w[11], 3);
-            __m128i a3 = _mm_cvtsi32_si128(w[12]);
-            a3 = _mm_insert_epi32(a3, w[13], 1); a3 = _mm_insert_epi32(a3, w[14], 2); a3 = _mm_insert_epi32(a3, w[15], 3);
-            const __m256i w0 = _mm256_set_m128i(a1, a0);
-            const __m256i w1 = _mm256_set_m128i(a3, a2);
-
-            const __m256i q  = _mm256_loadu_si256((const __m256i *) yb->qs);
-            const __m256i q0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q));
-            const __m256i q1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q, 1));
-            const __m256i dot = _mm256_add_epi32(_mm256_madd_epi16(w0, q0), _mm256_madd_epi16(w1, q1));
+            const __m256i dot = tq_dot16_q8_0(w, yb);
             acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), acc);
         }
     }
@@ -1589,3 +1596,56 @@ GGML_VEC_DOT_TQP_Q8_0(6)
 GGML_VEC_DOT_TQP_Q8_0(7)
 GGML_VEC_DOT_TQP_Q8_0(8)
 #undef GGML_VEC_DOT_TQP_Q8_0
+
+// TQ2_T x Q8_0: a Q8_0 block covers 8 trellis steps, each step's hash gives two codebook points (4 weights), so the
+// weights of a Q8_0 block are the same 16 int16 pairs as a TQP group
+void ggml_vec_dot_tq2_t_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_TQ2_T == 0);
+    UNUSED(bs); UNUSED(bx); UNUSED(by); UNUSED(nrc);
+    tqp_pt_init();
+
+    const int nb = n / QK_TQ2_T;
+    const block_tq2_t * GGML_RESTRICT x = (const block_tq2_t *) vx;
+    const block_q8_0  * GGML_RESTRICT y = (const block_q8_0  *) vy;
+
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+#else
+    float sumf = 0.0f;
+#endif
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+#pragma GCC unroll 4
+        for (int g = 0; g < 4; ++g) {
+            const block_q8_0 * yb = y + 4*i + g;
+            int32_t w[16];
+#pragma GCC unroll 8
+            for (int j = 0; j < 8; ++j) {
+                const int t = 8*g + j;
+                const uint32_t st = (((uint32_t) qs[(t + 31) & 31] << 8) | qs[t]) & TQ_STATE_MASK;
+                const uint32_t h  = st * 0x9e3779b1u;
+                w[2*j + 0] = tqp_pt_i16[h >> 21];
+                w[2*j + 1] = tqp_pt_i16[(h >> 10) & 2047u];
+            }
+#if defined(__AVX2__)
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tq_dot16_q8_0(w, yb)), _mm256_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d)), acc);
+#else
+            int32_t sumi = 0;
+            for (int j = 0; j < 16; ++j) {
+                sumi += (int16_t) (w[j] & 0xffff) * yb->qs[2*j] + (int16_t) ((uint32_t) w[j] >> 16) * yb->qs[2*j + 1];
+            }
+            sumf += (float) sumi * d * GGML_CPU_FP16_TO_FP32(yb->d);
+#endif
+        }
+    }
+#if defined(__AVX2__)
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    *s = _mm_cvtss_f32(r) * (1.0f / TQP_I16_SCALE);
+#else
+    *s = sumf * (1.0f / TQP_I16_SCALE);
+#endif
+}
