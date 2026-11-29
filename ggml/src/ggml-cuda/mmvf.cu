@@ -533,6 +533,12 @@ void launch_mul_mat_vec_f_cuda(
     if (GGML_CUDA_CC_IS_RDNA(ggml_cuda_info().devices[device].cc) && ncols <= 1024 && nrows*nchannels_dst*nsamples_or_ntokens >= 4096) {
         block_size_best = warp_size;
     }
+    // a handful of long rows (e.g. the 4-row hyper-connection inject, 4x10240) leaves all but a few CUs idle and each
+    // thread with a long chain of dependent loads: a 1024-thread block cuts the chain 4x (one block per row stays,
+    // so the reduction order changes only by the block size)
+    if (nrows*nchannels_dst*nsamples_or_ntokens <= 16 && ncols >= 4096) {
+        block_size_best = 1024;
+    }
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
@@ -583,6 +589,12 @@ void launch_mul_mat_vec_f_cuda(
         } break;
         case  256: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 256, is_multi_token_id>
+                (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
+                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+        } break;
+        case 1024: {
+            mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 1024, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
