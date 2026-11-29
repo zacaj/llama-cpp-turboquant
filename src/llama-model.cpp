@@ -2396,6 +2396,17 @@ void llama_model_base::load_tensors_hadamard() {
                     buft = ggml_backend_dev_buffer_type(dev);
                 }
             }
+            // host-resident routed experts (--cpu-moe, the MoE cache): the expert input comes from the device of the
+            // router, so transform it there, else every layer splits the graph twice to run the transform on the CPU
+            if (target == &hdmd.rot && ggml_backend_buft_is_host(buft)) {
+                const size_t sfx = weight_name.rfind("_exps.weight");
+                const size_t dot = sfx == std::string::npos ? sfx : weight_name.rfind('.', sfx); // "blk.N" | ".ffn_*_exps.weight"
+                const ggml_tensor * r = dot == std::string::npos ? nullptr :
+                    get_tensor((weight_name.substr(0, dot) + ".ffn_gate_inp.weight").c_str());
+                if (r && r->buffer && !ggml_backend_buffer_is_host(r->buffer)) {
+                    buft = ggml_backend_buffer_get_type(r->buffer);
+                }
+            }
             if (target == &hdmd.rot) {
                 preferred_buft = buft;
             } else if (preferred_buft) {
