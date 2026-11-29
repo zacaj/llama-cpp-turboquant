@@ -54,6 +54,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_IQ2_XS:
             mul_mat_q_case<GGML_TYPE_IQ2_XS, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_TQ2_T:
+            mul_mat_q_case<GGML_TYPE_TQ2_T, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_TQP5:
             mul_mat_q_case<GGML_TYPE_TQP5, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -428,6 +431,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 // -------------------------------------------------
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_TQ2_T:
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7:
