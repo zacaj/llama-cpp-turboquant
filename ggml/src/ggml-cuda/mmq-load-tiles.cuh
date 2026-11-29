@@ -1199,14 +1199,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-// TQP5/6/7: a 128-weight block is TQP_LANES lanes of 16 weights, each requantized to int8 with one
+// TQP5/6/7/8 and TQ2_T: a 128-weight block is TQP_LANES lanes of 16 weights, each requantized to int8 with one
 // scale (the Q8_0_16 tile layout of IQ2_XS). From Strata third_party/ggml-tq/tq-mmq-tiles.cuh (MIT).
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_tqp(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
 
-    constexpr int K           = tqp_k(type);
-    typedef typename tqp_block<K>::type block_t;
+    typedef typename tq_block_of<type>::type_t block_t;
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -1240,7 +1239,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_t * bxi = (const block_t *) x + kbx0 + i*stride + kbx;
 
         int q[4];
-        const float dq = tqp_lane_to_q8<K>(bxi, lane, q);
+        const float dq = tq_lane_to_q8<type>(bxi, lane, q);
 
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
