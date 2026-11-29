@@ -2261,6 +2261,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP: // routed experts only (checked below): build_moe_ffn reaches them through build_lora_mm_id
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2303,7 +2304,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         };
 
         for (const auto & weight_name : weight_names) {
-            if (!is_foldable_weight(weight_name)) {
+            const bool exps = weight_name.size() > 12 && weight_name.compare(weight_name.size() - 12, 12, "_exps.weight") == 0;
+            if (!is_foldable_weight(weight_name) || (arch == LLM_ARCH_QWEN4EXP && !exps)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
