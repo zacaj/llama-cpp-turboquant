@@ -73,7 +73,12 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     // before each graph: replays the device lookups of the last graph into the cache and publishes the next victims
-    void before_compute();
+    // n_tokens: the ubatch size of the next graph (0 = unknown: publish victims for the largest device ubatch)
+    void before_compute(int32_t n_tokens = 0);
+
+    // right after each graph is queued: queues the read-back of its lookup logs behind it, so that before_compute
+    // finds them done instead of waiting for a copy queued after the graph has finished
+    void after_compute();
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
