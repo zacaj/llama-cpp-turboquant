@@ -283,6 +283,9 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
+    // the ubatch size of the graph being computed (0 outside process_ubatch), for the MoE cache's victims
+    int32_t graph_n_tokens = 0;
+
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
