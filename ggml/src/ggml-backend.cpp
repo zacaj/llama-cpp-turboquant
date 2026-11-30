@@ -1269,6 +1269,9 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // GGML_SCHED_ASYNC_INPUTS: the split whose stream already waits for the previous use of the input copies
+    struct ggml_backend_sched_split * async_inputs_split;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2183,6 +2186,21 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+        // GGML_SCHED_ASYNC_INPUTS=1: inputs in host (pinned) buffers are queued as async uploads on the split's stream,
+        // with one wait per split instead of a full sync and a blocking copy per input. The user must not overwrite an
+        // input before the graph is synchronized (llama syncs on the outputs before setting the next inputs).
+        static const bool async_inputs = getenv("GGML_SCHED_ASYNC_INPUTS") && atoi(getenv("GGML_SCHED_ASYNC_INPUTS"));
+        if (async_inputs && input->buffer && ggml_backend_buffer_is_host(input->buffer) && ggml_is_contiguous(input) &&
+            ggml_is_contiguous(input_cpy) && ggml_nbytes(input) == ggml_nbytes(input_cpy)) {
+            if (sched->async_inputs_split != split) {
+                sched->async_inputs_split = split;
+                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                    ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                }
+            }
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            return true; // reads host memory asynchronously
+        }
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -2282,6 +2300,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    sched->async_inputs_split = NULL;
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
