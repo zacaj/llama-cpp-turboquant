@@ -779,12 +779,55 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+void llama_context::graph_slot_switch(int w) {
+    if (w == gslot_cur) {
+        return;
+    }
+    auto & park = gslots[gslot_cur];
+    park.sched  = std::move(sched);
+    park.res    = std::move(gf_res_prev);
+    park.active = gf_res_prev_active;
+
+    auto & g = gslots[w];
+    if (!g.sched) {
+        g.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(g.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(g.sched.get(), sched_graph_realloc, this);
+        for (auto & r : g.res) {
+            r = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        g.active = nullptr;
+    }
+    sched              = std::move(g.sched);
+    gf_res_prev        = std::move(g.res);
+    gf_res_prev_active = g.active;
+    gslot_cur          = w;
+}
+
+void llama_context::graph_slots_reset() {
+    for (int i = 0; i < (int) gslots.size(); ++i) {
+        if (i == gslot_cur) {
+            continue;
+        }
+        for (auto & r : gslots[i].res) {
+            if (r) {
+                r->reset();
+            }
+        }
+        gslots[i].active = nullptr;
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
     }
 
     sched_need_reserve = false;
+
+    graph_slot_switch(0);
+    graph_slots_reset();
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1055,6 +1098,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        graph_slots_reset();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1822,6 +1866,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    {
+        // small decode ubatches (e.g. speculative verify batches of varying width) each keep their own graph, so that
+        // alternating widths do not rebuild the graph every time (not for MTP contexts: their reuse races the target)
+        static const bool slots_off = getenv("LLAMA_GRAPH_SLOTS") && atoi(getenv("LLAMA_GRAPH_SLOTS")) == 0;
+        const bool use = !slots_off && (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+            ubatch.n_tokens <= (uint32_t) gslots.size() - 1;
+        graph_slot_switch(use ? (int) ubatch.n_tokens : 0);
+    }
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -3040,6 +3092,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    graph_slots_reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this

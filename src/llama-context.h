@@ -58,6 +58,11 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // one scheduler + graph results per small ubatch width, so speculative verify batches of varying width each
+    // keep a reusable graph (slot 0 is the default path, LLAMA_GRAPH_SLOTS=0 disables the others)
+    void graph_slot_switch(int w);
+    void graph_slots_reset();
+
     void synchronize();
     void synchronize_sampling();
 
@@ -455,6 +460,14 @@ private:
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    struct graph_slot {
+        ggml_backend_sched_ptr                sched;
+        std::array<llm_graph_result_ptr, 2>   res;
+        llm_graph_result *                    active = nullptr;
+    };
+    std::array<graph_slot, 9> gslots;
+    int gslot_cur = 0;
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
