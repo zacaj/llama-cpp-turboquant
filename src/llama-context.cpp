@@ -1944,7 +1944,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    graph_n_tokens = (int32_t) ubatch.n_tokens;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    graph_n_tokens = 0;
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3245,10 +3247,13 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     if (moe_cache) {
-        moe_cache->before_compute();
+        moe_cache->before_compute(graph_n_tokens);
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (moe_cache && status == GGML_STATUS_SUCCESS) {
+        moe_cache->after_compute();
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }

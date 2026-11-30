@@ -673,14 +673,20 @@ struct llama_moe_cache::impl {
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf;
         ggml_tensor * state = nullptr;
-        std::vector<int32_t> host; // the state up to the logs, as last uploaded
-        std::vector<int32_t> logs; // the logs, as read back
+        // the state up to the logs, as last uploaded, and the logs, as read back: in pinned host memory when the device has a
+        // host buffer type, so that their async copies are not staged through pageable memory, else in the vectors
+        std::vector<int32_t> host_vec;
+        std::vector<int32_t> logs_vec;
+        ggml_backend_buffer_ptr pinned;
+        int32_t * host = nullptr;
+        int32_t * logs = nullptr;
         int32_t off_pub  = 0;      // the published parts of the groups, contiguous
         int32_t n_pub    = 0;
         int32_t off_logs = 0;      // the logs of the layers, contiguous, up to the end
         int32_t n_logs   = 0;
         bool dirty = true;  // the host changed the cache of the device: upload the state before the next graph
         bool armed = false; // the last graph may have made device lookups
+        bool logs_queued = false; // after_compute queued the read-back of the last graph's logs
     };
 
     struct binding {
@@ -1242,8 +1248,22 @@ struct llama_moe_cache::impl {
             // as a weight, the lookups that read it run on the device
             ggml_backend_buffer_set_usage(ds.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             ggml_backend_buffer_clear(ds.buf.get(), 0);
-            ds.host.assign(ds.off_logs, 0);
-            ds.logs.assign(ds.n_logs, 0);
+            {
+                ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                ggml_backend_buffer_type_t hbt = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                const size_t n_bytes = ((size_t) ds.off_logs + ds.n_logs) * sizeof(int32_t);
+                if (hbt) {
+                    ds.pinned.reset(ggml_backend_buft_alloc_buffer(hbt, n_bytes));
+                }
+                if (ds.pinned) {
+                    ds.host = (int32_t *) ggml_backend_buffer_get_base(ds.pinned.get());
+                    memset(ds.host, 0, n_bytes);
+                } else {
+                    ds.host_vec.assign((size_t) ds.off_logs + ds.n_logs, 0);
+                    ds.host = ds.host_vec.data();
+                }
+                ds.logs = ds.host + ds.off_logs;
+            }
             dev_lookup = true;
 
             LLAMA_LOG_INFO("%s: %10s MoE cache device lookups for ubatches of up to %d tokens, state = %.2f KiB\n", __func__,
@@ -1539,7 +1559,7 @@ struct llama_moe_cache::impl {
     // the whole state but the published parts and the logs, from the host cache
     void upload_state(size_t id) {
         dev_state & ds = dstates[id];
-        int32_t * h = ds.host.data();
+        int32_t * h = ds.host;
         for (const group & g : groups) {
             if (g.id != (int32_t) id || g.max_tokens_dev == 0) {
                 continue;
@@ -1571,8 +1591,26 @@ struct llama_moe_cache::impl {
         ds.dirty = false;
     }
 
+    void after_compute() {
+        if (!dev_lookup) {
+            return;
+        }
+        static const bool off = getenv("LLAMA_MOE_LOGS_AFTER") && atoi(getenv("LLAMA_MOE_LOGS_AFTER")) == 0;
+        if (off) {
+            return;
+        }
+        for (size_t id = 0; id < dstates.size(); ++id) {
+            dev_state & ds = dstates[id];
+            if (ds.state == nullptr || !ds.armed || ds.logs_queued) {
+                continue;
+            }
+            ggml_backend_tensor_get_async(devices[id].backend, ds.state, ds.logs, ds.off_logs*sizeof(int32_t), ds.n_logs*sizeof(int32_t));
+            ds.logs_queued = true;
+        }
+    }
+
     // replay the device lookups of the last graph, then publish the victims of the next one
-    void before_compute() {
+    void before_compute(int32_t n_tokens) {
         if (!dev_lookup) {
             return;
         }
@@ -1585,7 +1623,9 @@ struct llama_moe_cache::impl {
             // the last graph and the uploads from ds.host are done before the host changes either
             ggml_backend_synchronize(backend);
             if (ds.armed) {
-                ggml_backend_tensor_get_async(backend, ds.state, ds.logs.data(), ds.off_logs*sizeof(int32_t), ds.n_logs*sizeof(int32_t));
+                if (!ds.logs_queued) {
+                    ggml_backend_tensor_get_async(backend, ds.state, ds.logs, ds.off_logs*sizeof(int32_t), ds.n_logs*sizeof(int32_t));
+                }
                 ggml_backend_synchronize(backend);
                 replay_logs(id);
             }
@@ -1623,12 +1663,16 @@ struct llama_moe_cache::impl {
             if (ds.dirty) {
                 upload_state(id);
             }
+
             for (const group & g : groups) {
                 if (g.id != (int32_t) id || g.max_tokens_dev == 0) {
                     continue;
                 }
-                int32_t * p = ds.host.data() + g.off_pub;
-                g.lru.eviction_order(order, g.n_victims);
+                int32_t * p = ds.host + g.off_pub;
+                // a graph of n tokens takes at most 2*per_token*n of them (see n_victims), so a prefix of the order is enough
+                const int32_t n_vict = n_tokens > 0 && n_tokens < g.max_tokens_dev
+                    ? std::min<int32_t>(g.n_victims, 2*(int32_t) g.layers.size()*n_expert_used*n_tokens) : g.n_victims;
+                g.lru.eviction_order(order, n_vict);
                 p[GGML_MOE_CACHE_P_HEAD]      = 0;
                 p[GGML_MOE_CACHE_P_N_VICTIMS] = (int32_t) order.size();
                 p[GGML_MOE_CACHE_P_GEN]       = gen;
@@ -1643,9 +1687,10 @@ struct llama_moe_cache::impl {
                 }
                 std::copy(order.begin(), order.end(), p + GGML_MOE_CACHE_P_VICTIMS);
             }
-            ggml_backend_tensor_set_async(devices[id].backend, ds.state, ds.host.data() + ds.off_pub, ds.off_pub*sizeof(int32_t),
+            ggml_backend_tensor_set_async(devices[id].backend, ds.state, ds.host + ds.off_pub, ds.off_pub*sizeof(int32_t),
                 ds.n_pub*sizeof(int32_t));
             ds.armed = true;
+            ds.logs_queued = false;
             upload_swaps(id);
         }
         if (cpu_leader.joinable()) {
@@ -1716,7 +1761,7 @@ struct llama_moe_cache::impl {
             if (l.ig < 0 || l.off_log < 0 || groups[l.ig].id != (int32_t) id) {
                 continue;
             }
-            const int32_t * log = ds.logs.data() + (l.off_log - ds.off_logs);
+            const int32_t * log = ds.logs + (l.off_log - ds.off_logs);
             if (log[GGML_MOE_CACHE_L_GEN] != gen) {
                 continue; // not looked up on the device by the last graph
             }
@@ -2182,8 +2227,12 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
-void llama_moe_cache::before_compute() {
-    pimpl->before_compute();
+void llama_moe_cache::before_compute(int32_t n_tokens) {
+    pimpl->before_compute(n_tokens);
+}
+
+void llama_moe_cache::after_compute() {
+    pimpl->after_compute();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
