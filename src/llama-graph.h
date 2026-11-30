@@ -307,6 +307,9 @@ public:
     const llm_arch arch;
 };
 
+// LLAMA_GDN_REPLAY=2: replay in the graph with the plain gated delta net op (=1: in ggml_gated_delta_net_replay)
+bool llama_gdn_replay_graph();
+
 class llm_graph_input_rs : public llm_graph_input_i {
 public:
     llm_graph_input_rs(const llama_memory_recurrent_context * mctx) : mctx(mctx) {}
@@ -328,6 +331,7 @@ public:
     ggml_tensor * s_rep_s = nullptr; // I32 [1]
     ggml_tensor * s_rep_r = nullptr; // I32 [K]
     ggml_tensor * s_rep_w = nullptr; // I32 [n_seq_tokens]
+    ggml_tensor * s_rep_i = nullptr; // I32 [5], ggml_gated_delta_net_replay (llama_memory_recurrent_context::replay_info)
 
     // fills the replay rows; before s_copy, which consumes the rollback index they need
     void set_replay(const llama_memory_recurrent_context * m) const;

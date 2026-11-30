@@ -527,13 +527,21 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_replay(const llama_memory_recurrent_context * m) const {
-    if (s_rep_s == nullptr) {
-        return;
+    if (s_rep_i != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(s_rep_i->buffer));
+        m->replay_info((int32_t *) s_rep_i->data);
     }
-    GGML_ASSERT(ggml_backend_buffer_is_host(s_rep_s->buffer) && ggml_backend_buffer_is_host(s_rep_r->buffer));
-    GGML_ASSERT(s_rep_w == nullptr || ggml_backend_buffer_is_host(s_rep_w->buffer));
-    m->replay_rows((int32_t *) s_rep_s->data, (int32_t *) s_rep_r->data,
-            s_rep_w ? (int32_t *) s_rep_w->data : nullptr, s_rep_w ? (uint32_t) s_rep_w->ne[0] : 0);
+    if (s_rep_s != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(s_rep_s->buffer) && ggml_backend_buffer_is_host(s_rep_r->buffer));
+        GGML_ASSERT(s_rep_w == nullptr || ggml_backend_buffer_is_host(s_rep_w->buffer));
+        m->replay_rows((int32_t *) s_rep_s->data, (int32_t *) s_rep_r->data,
+                s_rep_w ? (int32_t *) s_rep_w->data : nullptr, s_rep_w ? (uint32_t) s_rep_w->ne[0] : 0);
+    }
+}
+
+bool llama_gdn_replay_graph() {
+    static const bool v = getenv("LLAMA_GDN_REPLAY") && atoi(getenv("LLAMA_GDN_REPLAY")) == 2;
+    return v;
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
@@ -565,9 +573,9 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
 
-    res &= (s_rep_s != nullptr) == mctx->get_replay();
-    res &= s_rep_w == nullptr ? (!mctx->get_replay() || params.ubatch.n_seq_tokens > mctx->get_replay_k())
-                              : s_rep_w->ne[0] == params.ubatch.n_seq_tokens;
+    res &= (s_rep_s != nullptr || s_rep_i != nullptr) == mctx->get_replay();
+    res &= s_rep_s == nullptr || (s_rep_w == nullptr ? params.ubatch.n_seq_tokens > mctx->get_replay_k()
+                                                     : s_rep_w->ne[0] == params.ubatch.n_seq_tokens);
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
@@ -1296,8 +1304,8 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-    res &= inp_rs->s_rep_w == nullptr ? (!mctx->get_recr()->get_replay() || params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k())
-                                      : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens;
+    res &= inp_rs->s_rep_s == nullptr || (inp_rs->s_rep_w == nullptr ? params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k()
+                                                                     : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1345,8 +1353,8 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-    res &= inp_rs->s_rep_w == nullptr ? (!mctx->get_recr()->get_replay() || params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k())
-                                      : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens;
+    res &= inp_rs->s_rep_s == nullptr || (inp_rs->s_rep_w == nullptr ? params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k()
+                                                                     : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1420,8 +1428,8 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-    res &= inp_rs->s_rep_w == nullptr ? (!mctx->get_recr()->get_replay() || params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k())
-                                      : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens;
+    res &= inp_rs->s_rep_s == nullptr || (inp_rs->s_rep_w == nullptr ? params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k()
+                                                                     : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1505,8 +1513,8 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-    res &= inp_rs->s_rep_w == nullptr ? (!mctx->get_recr()->get_replay() || params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k())
-                                      : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens;
+    res &= inp_rs->s_rep_s == nullptr || (inp_rs->s_rep_w == nullptr ? params.ubatch.n_seq_tokens > mctx->get_recr()->get_replay_k()
+                                                                     : inp_rs->s_rep_w->ne[0] == params.ubatch.n_seq_tokens);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -4242,7 +4250,12 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
 
-    if (mctx_cur->get_replay()) {
+    if (mctx_cur->get_replay() && !llama_gdn_replay_graph()) {
+        GGML_ASSERT(n_seqs == 1);
+        inp->s_rep_i = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 5);
+        ggml_set_input(inp->s_rep_i);
+        ggml_set_name(inp->s_rep_i, "rs_rep_i");
+    } else if (mctx_cur->get_replay()) {
         GGML_ASSERT(n_seqs == 1);
         const int64_t K = mctx_cur->get_replay_k();
         inp->s_rep_s = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
@@ -4290,7 +4303,7 @@ ggml_tensor * llm_graph_context::build_rs(
 }
 
 ggml_tensor * llm_graph_context::build_rs_replay_state(llm_graph_input_rs * inp, ggml_tensor * s, int32_t state_size) const {
-    GGML_ASSERT(inp->s_rep_s != nullptr && inp->mctx->get_n_rs() == 1);
+    GGML_ASSERT(inp->mctx->get_replay() && inp->mctx->get_n_rs() == 1);
     const int32_t rs_zero = inp->mctx->get_rs_z();
 
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
@@ -4299,6 +4312,10 @@ ggml_tensor * llm_graph_context::build_rs_replay_state(llm_graph_input_rs * inp,
     ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
     ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
 
+    if (inp->s_rep_s == nullptr) {
+        // ggml_gated_delta_net_replay reads the row itself: only the shape is used
+        return ggml_view_2d(ctx0, states, state_size, 1, states->nb[1], 0);
+    }
     ggml_tensor * state = ggml_get_rows(ctx0, states, inp->s_rep_s);
     ggml_build_forward_expand(gf, state);
     return state;

@@ -127,6 +127,21 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor * xg = mctx_cur->get_xg_l(il);
         ggml_tensor * xb = mctx_cur->get_xb_l(il);
 
+        // LLAMA_GDN_REPLAY=1: all of it in the op (CUDA/HIP); =2: in the graph with the plain op
+        if (!llama_gdn_replay_graph()) {
+            ggml_tensor * gdn_out = ggml_gated_delta_net_replay(ctx0, q, k, v, g, b, ssm_states_all, inp->s_rep_i,
+                    x, xg, xb, (int) Kr, (int) kv_head);
+            ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+                S_v, H_v, n_seq_tokens, n_seqs,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, S_v * H_v),
+                ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+                0);
+            cb(output, "attn_output", il);
+            ggml_build_forward_expand(gf, gdn_out);
+            return output;
+        }
+
         ggml_tensor * xr  = ggml_get_rows(ctx0, x,  inp->s_rep_r); // [S_k*H_k + S_v*H_v, Kr]
         ggml_tensor * xgr = ggml_get_rows(ctx0, xg, inp->s_rep_r); // [H_v, Kr]
         ggml_tensor * xbr = ggml_get_rows(ctx0, xb, inp->s_rep_r);

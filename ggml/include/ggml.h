@@ -2452,6 +2452,28 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K);
 
+    // LLAMA_GDN_REPLAY (one sequence, scalar gate, CUDA/HIP only): as ggml_gated_delta_net with K = 1, but the state comes
+    // from a row of states [S_v*S_v*H, n_rows] and the op first replays kept tokens into it:
+    //   info (I32 [5]) = { state row to read, (unused), tokens to replay, first x row to replay, first x row to write }
+    //   s_write: the state row to write
+    //   x [S_k*H_k + S_v*H_v, n], xg [H, n], xb [H, n]: per token k then v, g, beta (consecutive rows)
+    // after the replay, a ubatch of at most k_max tokens stores the replayed state in the write row and its own tokens' inputs
+    // in the x rows from info[4]; a longer one stores its final state there and no inputs
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_replay(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * states,
+            struct ggml_tensor  * info,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * xg,
+            struct ggml_tensor  * xb,
+            int                   k_max,
+            int                   s_write);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

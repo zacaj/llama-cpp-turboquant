@@ -11379,6 +11379,9 @@ void ggml_compute_forward_gated_delta_net(
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
+    // ggml_gated_delta_net_replay: CUDA/HIP only
+    GGML_ASSERT(ggml_get_op_params_i32(dst, 1) == 0 && "ggml_gated_delta_net_replay is not implemented on the CPU");
+
     switch (src0->type) {
         case GGML_TYPE_F32:
             {

@@ -217,6 +217,8 @@ public:
     ggml_tensor * get_xg_l(int32_t il) const;
     ggml_tensor * get_xb_l(int32_t il) const;
     void          replay_rows(int32_t * s_row, int32_t * x_read, int32_t * x_write, uint32_t n_write) const;
+    // the same for ggml_gated_delta_net_replay: { S row, (unused), tokens to replay, first x row to replay, first x row to write }
+    void          replay_info(int32_t * out) const;
 
 private:
     const llama_memory_status status;

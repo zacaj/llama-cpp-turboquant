@@ -6466,6 +6466,45 @@ struct ggml_tensor * ggml_gated_delta_net(
     return result;
 }
 
+// ggml_gated_delta_net_replay
+
+struct ggml_tensor * ggml_gated_delta_net_replay(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * states,
+        struct ggml_tensor  * info,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * xg,
+        struct ggml_tensor  * xb,
+        int                   k_max,
+        int                   s_write) {
+    const int64_t S_v = v->ne[0];
+    const int64_t H   = v->ne[1];
+    GGML_ASSERT(v->ne[3] == 1 && q->ne[3] == 1 && g->ne[0] == 1);
+    GGML_ASSERT(states->type == GGML_TYPE_F32 && ggml_is_contiguous(states) && states->ne[0] == S_v*S_v*H);
+    GGML_ASSERT(info->type == GGML_TYPE_I32 && ggml_is_contiguous(info) && ggml_nelements(info) == 5);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == k->ne[0]*k->ne[1] + S_v*H);
+    GGML_ASSERT(xg->type == GGML_TYPE_F32 && ggml_is_contiguous(xg) && xg->ne[0] == H && xg->ne[1] == x->ne[1]);
+    GGML_ASSERT(xb->type == GGML_TYPE_F32 && ggml_is_contiguous(xb) && xb->ne[0] == H && xb->ne[1] == x->ne[1]);
+    GGML_ASSERT(k_max >= 1);
+    // as the plain op with a one-row view of the states (shape checks); the kernel reads the rows by info
+    struct ggml_tensor * s0 = ggml_view_4d(ctx, states, S_v, S_v, H, 1,
+            ggml_row_size(states->type, S_v), ggml_row_size(states->type, S_v*S_v), states->nb[1], 0);
+    struct ggml_tensor * result = ggml_gated_delta_net(ctx, q, k, v, g, beta, s0, 1);
+    ggml_set_op_params_i32(result, 1, k_max);
+    ggml_set_op_params_i32(result, 2, s_write);
+    result->src[6] = info;
+    result->src[7] = x;
+    result->src[8] = xg;
+    result->src[9] = xb;
+
+    return result;
+}
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(

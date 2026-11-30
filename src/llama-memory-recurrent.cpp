@@ -1528,6 +1528,26 @@ ggml_tensor * llama_memory_recurrent_context::get_xb_l(int32_t il) const {
     return mem->xb_l[il];
 }
 
+void llama_memory_recurrent_context::replay_info(int32_t * out) const {
+    const uint32_t K        = mem->n_rs_seq + 1;
+    const uint32_t cell_idx = mem->head;
+    const int32_t  src0     = mem->cells[cell_idx].src0;
+    uint32_t rollback = 0;
+    if (!mem->cells[cell_idx].seq_id.empty()) {
+        const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+        if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
+            rollback = mem->rs_idx[seq];
+        }
+    }
+    const uint32_t pend = mem->cell_pend_in[cell_idx];
+    GGML_ASSERT(rollback <= pend);
+    out[0] = src0;
+    out[1] = (int32_t) cell_idx;
+    out[2] = (int32_t) (pend - rollback);
+    out[3] = (int32_t) ((2*(uint32_t) src0     + mem->cell_xplane_in[cell_idx])*K);
+    out[4] = (int32_t) ((2*(uint32_t) cell_idx + 1 - mem->cell_xplane_in[cell_idx])*K);
+}
+
 void llama_memory_recurrent_context::replay_rows(int32_t * s_row, int32_t * x_read, int32_t * x_write, uint32_t n_write) const {
     const uint32_t K        = mem->n_rs_seq + 1;
     const uint32_t cell_idx = mem->head;
