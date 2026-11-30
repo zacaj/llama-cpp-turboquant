@@ -112,6 +112,75 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return output;
     }
 
+    // LLAMA_GDN_REPLAY (ported from tandem.cpp, here in the graph): the S state has one plane, the state before the last
+    // ubatch of at most K tokens, plus that ubatch's op inputs (x). First replay the kept tokens that survived the rollback
+    // (K x rows; the ones past them read the zero row: beta = 0, g = 0 leave the state as it is), then run the ubatch from
+    // there with no snapshots. A ubatch of at most K tokens stores the replayed state and its own inputs, a longer one
+    // its final state and none.
+    if (mctx_cur->get_replay()) {
+        GGML_ASSERT(n_seqs == 1 && g->ne[0] == 1);
+        const int64_t Kr  = mctx_cur->get_replay_k();
+        const int64_t S_k = k->ne[0];
+        const int64_t H_k = k->ne[1];
+
+        ggml_tensor * x  = mctx_cur->get_x_l(il);
+        ggml_tensor * xg = mctx_cur->get_xg_l(il);
+        ggml_tensor * xb = mctx_cur->get_xb_l(il);
+
+        ggml_tensor * xr  = ggml_get_rows(ctx0, x,  inp->s_rep_r); // [S_k*H_k + S_v*H_v, Kr]
+        ggml_tensor * xgr = ggml_get_rows(ctx0, xg, inp->s_rep_r); // [H_v, Kr]
+        ggml_tensor * xbr = ggml_get_rows(ctx0, xb, inp->s_rep_r);
+
+        ggml_tensor * k_r = ggml_view_4d(ctx0, xr, S_k, H_k, Kr, 1,
+                ggml_row_size(xr->type, S_k), xr->nb[1], xr->nb[1]*Kr, 0);
+        ggml_tensor * v_r = ggml_view_4d(ctx0, xr, S_v, H_v, Kr, 1,
+                ggml_row_size(xr->type, S_v), xr->nb[1], xr->nb[1]*Kr, ggml_row_size(xr->type, S_k*H_k));
+        ggml_tensor * g_r = ggml_reshape_4d(ctx0, xgr, 1, H_v, Kr, 1);
+        ggml_tensor * b_r = ggml_reshape_4d(ctx0, xbr, 1, H_v, Kr, 1);
+
+        // the outputs of the replayed tokens are not needed: k stands in for q
+        ggml_tensor * rep = ggml_gated_delta_net(ctx0, k_r, k_r, v_r, g_r, b_r, s, 1);
+        ggml_tensor * s_mid = ggml_view_4d(ctx0, rep, S_v, S_v, H_v, 1,
+                ggml_row_size(rep->type, S_v), ggml_row_size(rep->type, S_v*S_v), ggml_row_size(rep->type, S_v*S_v*H_v),
+                ggml_row_size(rep->type, S_v*H_v*Kr));
+        cb(s_mid, "state_replayed", il);
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s_mid, 1);
+        ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+            S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(gdn_out->type, S_v),
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+            0);
+        cb(output, "attn_output", il);
+
+        const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+        ggml_tensor * s_dst = ggml_view_1d(ctx0, ssm_states_all, hparams.n_embd_s(), kv_head * row_size);
+
+        if (n_seq_tokens <= Kr) {
+            GGML_ASSERT(inp->s_rep_w != nullptr);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, s_mid, hparams.n_embd_s()), s_dst));
+
+            // keep the ubatch's inputs: per token a row of x (k, then v), xg and xb
+            GGML_ASSERT(k->nb[1] == (size_t) ggml_row_size(k->type, S_k) && v->nb[1] == (size_t) ggml_row_size(v->type, S_v));
+            GGML_ASSERT(ggml_is_contiguous(g) && ggml_is_contiguous(b));
+            ggml_tensor * k_2d = ggml_view_2d(ctx0, k, S_k*H_k, n_seq_tokens, k->nb[2], 0);
+            ggml_tensor * v_2d = ggml_view_2d(ctx0, v, S_v*H_v, n_seq_tokens, v->nb[2], 0);
+            ggml_tensor * x_k  = ggml_view_2d(ctx0, x, S_k*H_k, x->ne[1], x->nb[1], 0);
+            ggml_tensor * x_v  = ggml_view_2d(ctx0, x, S_v*H_v, x->ne[1], x->nb[1], ggml_row_size(x->type, S_k*H_k));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, x_k, k_2d, inp->s_rep_w));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, x_v, v_2d, inp->s_rep_w));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, xg, ggml_reshape_2d(ctx0, g, H_v, n_seq_tokens), inp->s_rep_w));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, xb, ggml_reshape_2d(ctx0, b, H_v, n_seq_tokens), inp->s_rep_w));
+        } else {
+            ggml_tensor * s_fin = ggml_view_1d(ctx0, gdn_out, hparams.n_embd_s(),
+                    ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, s_fin, s_dst));
+        }
+
+        return output;
+    }
+
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
 

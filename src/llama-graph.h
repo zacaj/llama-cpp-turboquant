@@ -323,6 +323,15 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // LLAMA_GDN_REPLAY (llama_memory_recurrent_context::replay_rows): the S row, the K x rows to replay, and the x rows this
+    // ubatch's tokens are kept in (nullptr for a ubatch of more than K tokens, which keeps none)
+    ggml_tensor * s_rep_s = nullptr; // I32 [1]
+    ggml_tensor * s_rep_r = nullptr; // I32 [K]
+    ggml_tensor * s_rep_w = nullptr; // I32 [n_seq_tokens]
+
+    // fills the replay rows; before s_copy, which consumes the rollback index they need
+    void set_replay(const llama_memory_recurrent_context * m) const;
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
@@ -1506,6 +1515,9 @@ struct llm_graph_context {
                 int32_t   state_size,
                 int32_t   n_seqs,
             const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+
+    // LLAMA_GDN_REPLAY: the ubatch's (single) state from the one S plane, [state_size, 1]
+    ggml_tensor * build_rs_replay_state(llm_graph_input_rs * inp, ggml_tensor * s, int32_t state_size) const;
 
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
     // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch

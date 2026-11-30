@@ -79,6 +79,24 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // LLAMA_GDN_REPLAY=1 (ported from tandem.cpp; one sequence, scalar-gate gated delta net layers on the GPU): instead of
+    // 1 + n_rs_seq snapshot planes of the S state, one plane (the state before the last ubatch of at most n_rs_seq + 1
+    // tokens) plus that ubatch's inputs to the delta net per token (k, v, g, beta in x_l); the graph replays the tokens kept
+    // after a rollback before the next ubatch. The R (conv) state keeps its snapshot planes.
+    // x_l rows: token slot t of plane p of data row r is row (2*r + p)*K + t (K = n_rs_seq + 1), the last row stays zero
+    // (a replay slot past the kept tokens reads it: beta = 0 and g = 0 leave the state exactly as it is)
+    bool     replay  = false;
+    uint32_t n_x_tok = 0; // floats per token in x_l: k then v; g and beta in xg_l / xb_l (the op takes them contiguous)
+    std::vector<ggml_tensor *> x_l;
+    std::vector<ggml_tensor *> xg_l;
+    std::vector<ggml_tensor *> xb_l;
+    std::vector<uint32_t> row_pend;   // per data row: tokens of its last ubatch kept in x_l (0: the S plane is current)
+    std::vector<uint32_t> row_xplane; // per data row: the x_l plane holding them
+    // staged by find_slot for the cells head..head+n: the source row's pending tokens and x plane
+    std::vector<uint32_t> cell_pend_in;
+    std::vector<uint32_t> cell_xplane_in;
+    uint32_t x_zero_row() const { return 2*size*(n_rs_seq + 1); }
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -138,7 +156,10 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    // replay: rows_s are the S rows (one plane), x_rows / x_rep the kept inputs' first x row and the tokens to replay, per cell
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+            const std::vector<std::pair<uint32_t, uint32_t>> * rows_s = nullptr, const std::vector<uint32_t> * x_rows = nullptr,
+            const std::vector<uint32_t> * x_rep = nullptr) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -186,6 +207,16 @@ public:
     ggml_tensor * get_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    // LLAMA_GDN_REPLAY (single-sequence ubatches): whether the S state replays, its x_l per layer, and, for the ubatch:
+    // the S row, the K x rows to replay (the zero row past the kept tokens) and the n x rows its tokens are kept in
+    // (call before s_copy(), which consumes the rollback index)
+    bool          get_replay() const;
+    uint32_t      get_replay_k() const;
+    ggml_tensor * get_x_l(int32_t il) const;
+    ggml_tensor * get_xg_l(int32_t il) const;
+    ggml_tensor * get_xb_l(int32_t il) const;
+    void          replay_rows(int32_t * s_row, int32_t * x_read, int32_t * x_write, uint32_t n_write) const;
 
 private:
     const llama_memory_status status;
