@@ -2342,6 +2342,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
             case LLM_ARCH_QWEN4EXP: // routed experts only (checked below): build_moe_ffn reaches them through build_lora_mm_id
+            // inkling2_loop (Inkling-2-Mini): routed experts (fused gate_up + down) go through build_moe_ffn ->
+            // build_lora_mm_id on every pass of the looped core; llama_verify_hadamard_graph is the backstop
+            case LLM_ARCH_INKLING2_LOOP:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2382,9 +2385,13 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             return false;
         };
 
+        // qwen4exp and inkling2_loop are accepted for routed-expert folding only: their dense attn/ffn weights
+        // sit next to convolutions and lookup tables whose matmuls are not build_lora_mm calls
+        const bool exps_only = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_INKLING2_LOOP;
+
         for (const auto & weight_name : weight_names) {
             const bool exps = weight_name.size() > 12 && weight_name.compare(weight_name.size() - 12, 12, "_exps.weight") == 0;
-            if (!is_foldable_weight(weight_name) || (arch == LLM_ARCH_QWEN4EXP && !exps)) {
+            if (!is_foldable_weight(weight_name) || (exps_only && !exps)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
