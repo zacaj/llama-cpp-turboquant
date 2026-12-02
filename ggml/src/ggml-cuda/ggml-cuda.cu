@@ -4850,17 +4850,29 @@ static bool ggml_cuda_quantized_mul_mat_reads(const ggml_cgraph * cgraph, int no
 // a single node handled by ggml_cuda_try_fuse (it skips no further node)
 static constexpr int GGML_CUDA_FUSED_SINGLE = -1;
 
-// run produce(q8_1) where q8_1 is null, or, when one token's row t (f32) is read by a quantized matvec soon after
+// TEMP LLAMA_Q8_1_PRODUCER_ROWS=N: how many rows a producer fusion may write q8_1 for (1 = one token, the old limit).
+// A speculative verify batch is ~5 rows, where this saves one quantize_q8_1 dispatch per activation (doc 11).
+static int64_t ggml_cuda_q8_1_producer_max_rows() {
+    static const int64_t n = [] {
+        const char * e = getenv("LLAMA_Q8_1_PRODUCER_ROWS");
+        return e ? (int64_t) atoi(e) : (int64_t) 1;
+    }();
+    return n;
+}
+
+// run produce(q8_1) where q8_1 is null, or, when t (f32, up to LLAMA_Q8_1_PRODUCER_ROWS rows) is read by a quantized matvec soon after
 // node_idx, a q8_1 input cache entry the producer also writes t into
 template <typename F>
 static void ggml_cuda_produce_with_q8_1(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int node_idx,
                                         const ggml_tensor * t, F && produce) {
-    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nrows(t) != 1 ||
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nrows(t) > ggml_cuda_q8_1_producer_max_rows() ||
             t->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_cuda_quantized_mul_mat_reads(cgraph, node_idx, t)) {
         produce(nullptr);
         return;
     }
-    const size_t q8_1_size = t->ne[0] * sizeof(block_q8_1)/QK8_1;
+    // ne[0] is a multiple of MATRIX_ROW_PADDING, so the rows are unpadded and contiguous: the same flat layout
+    // ggml_cuda_mul_mat_vec_q's own quantize would write, and the same size it looks the cache entry up by
+    const size_t q8_1_size = ggml_nrows(t) * t->ne[0] * sizeof(block_q8_1)/QK8_1;
     ggml_backend_cuda_context::mmvq_q8_1_cache_entry & entry =
         cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no].alloc(cuda_ctx->pool(), q8_1_size);
     produce(entry.buf->get());
@@ -4878,11 +4890,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
     // the hyper-connection mix feeds quantized matvecs (q/k/v, z, the experts): also write it as q8_1 into their input
-    // cache, one token
+    // cache; up to LLAMA_Q8_1_PRODUCER_ROWS rows (a speculative verify batch)
     if (node->op == GGML_OP_DSV4_HC_PRE && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
-            node->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nrows(node) == 1 &&
+            node->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nrows(node) <= ggml_cuda_q8_1_producer_max_rows() &&
             ggml_cuda_quantized_mul_mat_reads(cgraph, i + 1, node)) {
-        const size_t q8_1_size = node->ne[0] * sizeof(block_q8_1)/QK8_1;
+        const size_t q8_1_size = ggml_nrows(node) * node->ne[0] * sizeof(block_q8_1)/QK8_1;
         ggml_backend_cuda_context::mmvq_q8_1_cache_entry & entry =
             cuda_ctx->mmvq_q8_1_cache[cuda_ctx->curr_stream_no].alloc(cuda_ctx->pool(), q8_1_size);
         ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, entry.buf->get());
