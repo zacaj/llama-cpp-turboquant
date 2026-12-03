@@ -298,6 +298,36 @@ experts in registers) is the obvious shape if it is ever worth it.
 `convert_unary_cont_vec4` (513 ms, 3,830 calls, 134 us) is already contiguous and vectorised by its
 name and was not investigated further.
 
+### Why there is no overlap: ONE shared staging buffer (measured)
+
+`LLAMA_EXPERT_DST_PROBE` printed the staging tensor each expert copy writes into. Across 40 distinct
+source tensors there are **2 unique `dst` pointers**:
+
+```
+blk.0.ffn_gate_exps  dst=0x7f671a948280 231.2MiB    blk.1.ffn_gate_exps  dst=0x7f671a948280
+blk.0.ffn_up_exps    dst=0x7f671a948280              blk.1.ffn_up_exps    dst=0x7f671a948280
+blk.0.ffn_down_exps  dst=0x7f671d4b6e80 450.0MiB    blk.1.ffn_down_exps  dst=0x7f671d4b6e80
+```
+
+One buffer shared by **gate and up across all 48 layers**, a second for **down**. So the scheduler's
+full drain before every copy (`ggml-backend.cpp` ~2045, *"wait for the split backend to finish using
+the input before overwriting it"*) is **load-bearing, not an oversight** - there is one buffer to
+overwrite. That is why overlap measures 0.1%.
+
+**This kills the cheap version of the fix.** Enabling the scheduler's copy slots + events (blocked
+today by `model.n_devices() > 1 && ... && cparams.moe_cache_size == 0` at `llama-context.cpp:577`)
+would not help on its own: events cannot conjure a second buffer. Real double-buffering has to come
+first. (An earlier note here guessed slots+events might be most of the fix: wrong.)
+
+**Cheapest useful step:** gate and up share a buffer *within* a layer too, so each layer runs
+`copy gate -> mm gate -> copy up -> mm up -> copy down -> mm down`, fully serialized - matching the
+~4.6 syncs per layer-visit measured. **One extra ~231 MiB staging buffer** would let `up`'s copy
+overlap `gate`'s matmul, covering two thirds of the expert traffic. A second ~450 MiB buffer extends
+it to `down`, and per-layer alternation needs both.
+
+Note the buffers are sized per layer (231.2 vs 206.2 MiB across layers) because GSQ-RCO gives layers
+different quant types.
+
 ### Design note: why the prefetch is tractable, and what it costs
 
 Overlapping means uploading layer N+1's experts while layer N computes. In general that is impossible
