@@ -205,8 +205,30 @@ gate for pure data movement, unlike the tiling changes in doc 11. Taken only for
 `LLAMA_CONCAT_SU_TILED=0` forces the old path.
 
 **Worth checking elsewhere:** the same strided-operand pattern may affect other ggml elementwise
-kernels that accept arbitrary `nb[0]`. `convert_unary_cont_vec4` (513 ms) and `mm_ids_helper`
-(856 ms) are the next largest prefill kernels and have not been looked at.
+kernels that accept arbitrary `nb[0]`.
+
+### `mm_ids_helper`: 856 ms, one warp per expert re-scanning every token (open)
+
+`ggml/src/ggml-cuda/mmid.cu`. Not a strided read - a shape mismatch with prefill:
+
+```c
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)   // 32 threads per block
+const int expert = blockIdx.x;                             // one block per expert
+for (; it < n_tokens && ...; ++it)                         // each block scans ALL tokens
+```
+
+**One warp per expert, and every expert block re-scans the whole ids array**: O(n_expert x n_tokens
+x n_expert_used) = 512 x 1779 x 8 ~= 7.3M id reads per call, run by only 512 x 32 = 16K threads -
+very low occupancy on an 84-CU card. The design is right for decode (n_tokens 1-5, which is where it
+normally runs); at prefill it does 512x redundant scans. 1,407 calls x 608 us = **856 ms**, 5.4% of
+prefill compute.
+
+Not attempted: fixing it means restructuring upstream index logic where the `nex_prev` ordering has
+to stay exact, and the payoff is bounded at 5.4%. A prefill-only variant (one block per token range,
+experts in registers) is the obvious shape if it is ever worth it.
+
+`convert_unary_cont_vec4` (513 ms, 3,830 calls, 134 us) is already contiguous and vectorised by its
+name and was not investigated further.
 
 ### Design note: why the prefetch is tractable, and what it costs
 
