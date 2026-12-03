@@ -238,6 +238,11 @@ here is QFN-specific; only PLE (2 files) is narrow.**
    is inflated by that much.
 4. **End-to-end tok/s cannot resolve changes under ~2%.** Draft acceptance wanders 0.61–0.77 between
    identical arms, which moves tok/s far more. Use dispatch count or the profiler's verify wall.
+4b. **Prefill's noise floor is worse: ~5%.** A cold prefill is **one sample per server start** (the
+   prefix cache makes a second run meaningless), so it cannot be averaged cheaply. Measured 761.6 and
+   802.2 t/s for two runs of an *identical* arm. So any prefill change under ~10% must be judged on
+   profiled kernel time, not wall-clock t/s — and A/B arms should be interleaved (0,1,0,1) so the
+   spread is visible instead of assumed.
 5. **Baselines must have committed features ON.** One census was taken with
    `LLAMA_Q8_1_PRODUCER_ROWS` at its default 1, i.e. with our own landed fix off, overstating
    `quantize_q8_1` by 44%.

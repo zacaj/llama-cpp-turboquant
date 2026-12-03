@@ -171,7 +171,42 @@ between-graph swaps. The prefill uploads are issued from
 `llama_context::sched_copy_experts` (`src/llama-context.cpp:3424`) on the compute backend instead.
 
 Residual after that is prefill compute: `mul_mat_q` 5.6 s, `flash_attn_ext` 2.5 s,
-`concat_state_update_f32` 1.33 s (3,267 µs/call, unexplained), `mm_ids_helper` 0.86 s.
+~~`concat_state_update_f32` 1.33 s~~ **fixed, see below**, `mm_ids_helper` 0.86 s.
+
+**Note the target this sets.** Strata's *whole* prefill is 11.8-13.6 s for 22,962 tokens
+(1,690-1,950 t/s); llama's **compute alone** was 16.9 s. So perfect overlap lands llama at
+~1,359 t/s and still leaves 1.24-1.43x, with the residual being compute. Overlap is necessary but
+not sufficient.
+
+### `concat_state_update_f32`: a transposed read, fixed (4.2x on the kernel)
+
+The GDN conv-state update read its `b` operand - the new tokens - from a transposed view:
+**b[1779, 10240] with `nb0` = 10240 floats and `nb1` = 1**. The flat kernel maps consecutive threads
+along dim 0, so every thread of a warp read a different cache line: 139 MiB in ~3.3 ms, **46 GB/s**.
+`a` is required contiguous in dim 0 by the existing guard, but `b` is read with an explicit `sb0`,
+which is how the strided case slipped through.
+
+Fixed by moving each 32x32 tile through LDS (read mapped along i1 where `b` is contiguous, write
+mapped along i0 where the output and new state are contiguous), `ggml/src/ggml-cuda/concat.cu`,
+committed as `eaba8a3ed` on `gsched`:
+
+| | calls | total | per call |
+|---|---|---|---|
+| `concat_state_update_f32` | 407 | 1,329.7 ms | 3,267 µs |
+| `concat_state_update_tiled_f32` | 333 | **316.0 ms** | **948.9 µs** |
+
+**4.2x on total kernel time** (−1,013 ms; the 74 remaining flat calls are the small shapes, 0.3 ms),
+187 GB/s effective. Whole-prefill compute **16,893 → 15,956 ms (−5.5%)**, profiled prefill
+668.0 → 687.4 t/s. Still only ~23% of peak bandwidth, so more is available.
+
+Output is **bit-identical** (md5 of generated text matches across interleaved A/B arms) - the valid
+gate for pure data movement, unlike the tiling changes in doc 11. Taken only for
+`n0 >= 32 && n1 >= 32` and a strided `b`, so decode (n0 = 5 or 11 here) keeps the flat kernel.
+`LLAMA_CONCAT_SU_TILED=0` forces the old path.
+
+**Worth checking elsewhere:** the same strided-operand pattern may affect other ggml elementwise
+kernels that accept arbitrary `nb[0]`. `convert_unary_cont_vec4` (513 ms) and `mm_ids_helper`
+(856 ms) are the next largest prefill kernels and have not been looked at.
 
 ### Design note: why the prefetch is tractable, and what it costs
 
