@@ -92,6 +92,7 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | async scheduler inputs + resident PLE | +3.5% | 09 |
 | `LLAMA_Q8_1_PRODUCER_ROWS=8` (producer fusion for multi-row verify batches) | 248 → 163 quantizes/verify, −0.29 ms dead; code 75.6 → 81.0 | 11 |
 | GDN_REPLAY port | −480 MiB VRAM, speed-neutral | 08 |
+| **tail-aware checkpoint break** (mid-prompt breaks need a worthwhile batch; fine only in the tail) | cold prefill **699.6 → 783.9 t/s (+12%)**, chunks 12 → 8, with late-edit reuse, append reuse and late-edit latency all unchanged — Pareto-dominant | 05 |
 
 **Tried and did not work** — do not re-propose without new evidence:
 
@@ -109,8 +110,39 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | q8_1 path in `ggml_cuda_op_swiglu` | dead code — SWIGLU never reaches the fusion matcher | 11 |
 | `--moe-cache-cpu-share` 0.95 | worse (30.4 vs 36.3 tok/s) | 05 |
 | mmvq MUL_MAT_ID table 4 → 5 tokens | flat | 07 |
+| **Expert upload overlap via a staging slab** (`LLAMA_EXPERT_OVERLAP=1`) | **+1.8%, noise.** Stream separation works, but the slab's D2D hand-off adds **193,003 `copyBuffer` kernels / 1,707 ms** — uploads are fragmented ~69 ranges per tensor by the MoE cache, so every gap becomes a kernel. Kept, default off | 05 |
+| `LLAMA_EXPERT_UPLOAD_ALL` (skip the `ids` readback, upload every expert) | **−6.1%** at N=512 (checkpoints make chunks as small as 47 tokens, which select few experts); **−0.8%, noise** at N=4000. Removing the per-layer drain buys nothing | 05 |
 
-Three landed, ten didn't. The ten were ten different hypotheses, not one relitigated.
+Three landed, twelve didn't. Each was a different hypothesis, not one relitigated.
+
+**Prefill is not an overlap problem (2026-12-03).** Measured 33,443 ms = 15,956 compute + 10,188
+expert H2D + 7,299 idle, all on one stream. Overlap is worth ~nothing (measured, see 05).
+
+**But the gap is chunk count, not kernel efficiency.** An earlier version of this entry said "the
+3.1× gap is in the kernels" — that was wrong, derived before the FLOP arithmetic was done. With
+`n_embd` 2560, `n_ff_exp` 640, 10 of 512 experts, 48 layers, the expert FFN is 4.72 GFLOP/token =
+**115.7 TFLOP** for 24,516 tokens. `mul_mat_q` does that in 5,671 ms = **~20.4 TFLOPS**, already near
+the 7900 XT's ~25.7 TFLOPS fp32 vector peak (headroom is in the int8 matrix cores, maybe 1.5–2×).
+Strata's *entire* 12,900 ms must cover the same 115.7 TFLOP, so its sustained rate is comparable —
+its compute is **not** dramatically better.
+
+Strata wins on passes over the expert set: it uses a 32768 prefill chunk, so a 24.5k prompt is **one**
+pass (~28 GiB / 23 GB/s ≈ 1.2 s of H2D). We fragment into ~11 chunks (`--ctx-checkpoints 32` plus
+`-ub 8192`, one chunk as small as 47 tokens) and **re-upload the whole expert set per chunk regardless
+of chunk size**. Predicted wall with one chunk ≈ 25 s ≈ 980 t/s; independently corroborated by the
+measured **ub 6144 / ckpt 0 = 1005.7 t/s vs ub 2048 / ckpt 32 = 654.6** (1.54×).
+
+Ranked, with the evidence class of each:
+
+| lever | worth | cost |
+|---|---|---|
+| fewer, larger chunks (deferred checkpoint break) | ~1.4×, **measured** | small, scoped (see 05) |
+| `mul_mat_q` matrix-core utilization | 1.5–2×, **estimated from roofline** | large, kernel work |
+| upload overlap / prefetch / buffering | 1.0×, **measured** | already spent, dead end |
+
+Do the chunk fix first. `--ctx-checkpoints 0` is **not** the way to get it: 0% prompt reuse, 55×
+regression on appended turns (240 ms → 13,192 ms). The fix must keep checkpoints and only defer the
+batch break until the batch has accumulated a reasonable fraction of `n_ubatch`.
 
 ## 3a. Viability: is parity reachable at all?
 

@@ -328,6 +328,176 @@ it to `down`, and per-layer alternation needs both.
 Note the buffers are sized per layer (231.2 vs 206.2 MiB across layers) because GSQ-RCO gives layers
 different quant types.
 
+### BUILT AND MEASURED 2026-12-03: the slab variant works and does not pay (+1.8%, noise)
+
+Implemented `LLAMA_EXPERT_OVERLAP=1` (default off): a new optional backend iface triple
+`upload_begin`/`upload_range`/`upload_end`, a dedicated CUDA upload stream
+(`GGML_CUDA_MAX_STREAMS-1`), a staging slab with two events, and a scheduler change that skips the
+full drain for host weights when that path is active (`ggml-backend.cpp`, gated on the same env var
+so behaviour is byte-identical when off).
+
+The mechanism is confirmed working: H2D moved to stream 6, kernels stayed on stream 4. Result:
+
+| | t/s |
+|---|---|
+| baseline | 705.6 |
+| built, overlap off | 704.6 (no regression, as required) |
+| overlap on | 717.2 (**+1.8%, under the ~5% noise floor**) |
+
+**Why it does not pay: `cudaMemcpyDeviceToDevice` is a kernel on ROCm.** The slab hands bytes to
+`dst` with a D2D per uploaded range, and each expert tensor's upload is fragmented into **~69 ranges**
+(the MoE cache holds scattered experts; the H2D only fills the gaps). Measured on the overlap run:
+**193,003 `__amd_rocclr_copyBuffer` kernels, 1,707.6 ms** on the compute stream — ~160k kernels added
+versus baseline, which at the §1 rate of ~3.6 us/kernel cancels almost exactly the H2D time hidden.
+This is trap 2 of `00-STATE.md` (kernel count is the metric) walked into from a new direction.
+
+Coalescing to one D2D per tensor is **not** available: the gaps between ranges are cache-provided
+experts already written into `dst`, so a span copy would overwrite them with uninitialized slab bytes.
+
+**Therefore the slab is the wrong design.** The next step is the original one: upload *directly into
+`dst`* on the upload stream (no D2D at all, no added kernels) and get the buffer separation from
+ggml-alloc instead, by giving the host-weight staging copies of `gate`/`up`/`down` distinct
+allocations. Costs VRAM (~3 rotating buffers of the largest tensor, ~1.35 GiB, versus 450 MiB for the
+slab) and touches `tensor_copy` allocation at `ggml-backend.cpp:1702`, where `ggml_set_input` +
+`ggml_set_output` are applied only when `n_copies > 1` — those flags are exactly what stops galloc
+recycling the region, and their absence is the real reason the buffers alias.
+
+### Two other things ruled out the same day
+
+- **`LLAMA_EXPERT_UPLOAD_ALL=N`** (skip the `ids` readback at >= N rows and upload every expert,
+  removing the per-layer blocking `ggml_backend_synchronize`): **662.3 t/s, -6.1%** at N=512. The
+  combinatorial argument that a large ubatch selects every expert is wrong *in practice* because
+  `--ctx-checkpoints 32` fragments the prompt into chunks as small as 47 tokens, which genuinely
+  select only a fraction of the 512 experts. At N=4000 (large chunks only, where the extra traffic is
+  ~nil) it is **700.2 t/s vs 705.6 baseline** — so removing the per-layer drain buys *nothing
+  measurable*, and the 21% idle is not the `ids` readback. The flag is left in, default off.
+- **The router dependency caps overlap at within-layer.** Layer N+1's uploads cannot be issued during
+  layer N's compute, because which experts to upload is known only after layer N+1's router runs,
+  which is after layer N's FFN. Cross-layer prefetch is structurally unavailable without predicting
+  the selection (what Strata's expert profiling does).
+
+### The ceiling, and why prefill is not an overlap problem
+
+Measured on the 24,516-token cold prefill (`ub8192-tiled`): window 33,443 ms = kernels 15,956 ms
+(47.7%) + expert H2D 10,188 ms (30.5%) + idle 7,299 ms (21.8%), all on one stream.
+
+Perfect overlap gives `max(compute, copy)` = 15,956 ms, i.e. wall 33,443 -> ~23,255 ms, **1.44x** —
+and that is the ceiling with *zero* expert traffic, not just with perfect overlap. But 24,516 tokens
+at Strata's ~1,900 t/s is **~12,900 ms**, which is *less than our compute time alone*. So the 3.1x
+gap cannot be closed by overlap, prefetch, or buffering at all: **our kernels are the binding
+constraint.** Where the compute goes:
+
+| kernel | ms | calls |
+|---|---|---|
+| `mul_mat_q` (expert FFN, IQ3_XXS via MMQ) | 5,671 | 3,951 |
+| `flash_attn_ext_f16<256,256,16,4>` | 2,543 | 120 |
+| `mm_ids_helper<10>` | 856 | 1,407 |
+| `gated_delta_net_cuda` | 749 | 396 |
+| rocBLAS `Cijk_*` | 1,141 | 1,197 |
+| `dsv4_hc_pre/post_f32` | 957 | 2,072 |
+| `convert_unary_cont_vec4<float,bf16>` | 513 | 3,830 |
+
+**Correction (same day, after doing the FLOP arithmetic):** the line above is right that compute sets
+a floor, but the conclusion drawn from it here first — "the remaining ~2.3x is in the kernels" — was
+wrong. The expert FFN is 2x(2560x640) + 2x(640x2560) = 9.83 MFLOP/expert/token/layer, x10 experts x48
+layers = 4.72 GFLOP/token, x24,516 tokens = **115.7 TFLOP**. `mul_mat_q` does it in 5,671 ms =
+**~20.4 TFLOPS**, already near the 7900 XT's ~25.7 TFLOPS fp32 vector peak; the headroom is the int8
+matrix cores, perhaps 1.5-2x, and it is expensive kernel work. Strata's entire 12,900 ms covers the
+same 115.7 TFLOP, so its sustained rate is comparable and its compute is **not** dramatically better.
+
+**The gap is passes over the expert set.** Strata's 32768 prefill chunk makes a 24.5k prompt one pass
+(~28 GiB / 23 GB/s ~ 1.2 s of H2D). We fragment into ~11 chunks and re-upload the whole expert set per
+chunk *regardless of chunk size* — one chunk measured 47 tokens. Predicted wall with one chunk ~25 s
+~ 980 t/s, corroborated by the measured **ub 6144 / ckpt 0 = 1005.7 t/s** vs **ub 2048 / ckpt 32 =
+654.6** (1.54x).
+
+So the next step is the deferred checkpoint break (keep checkpoints, defer the user-start batch break
+until the batch holds a reasonable fraction of `n_ubatch`), *not* kernel work and not the upload path.
+`--ctx-checkpoints 0` is not an acceptable shortcut: 0% prompt reuse, 55x on appends.
+
+### BUILT AND MEASURED 2026-12-03: the checkpoint break fix, +12% cold at no reuse cost
+
+`tools/server/server-context.cpp`, the user-start break in the prompt-fill loop. Two independent break
+sources fragment the prompt; this one was producing the tiny chunks. The min-step guard compares `pos`
+against the last **created** checkpoint, and a break does not always create one, so two user messages
+47 tokens apart can both break. Added: a mid-prompt break must also have filled a worthwhile fraction
+of the batch.
+
+The threshold is **position-dependent**, which turned out to matter more than its value. A wasted pass
+over the experts costs the same wherever the chunk is, but a checkpoint's *value* is concentrated near
+the end of the prompt, because a divergent edit is almost always to a recent message. Measured chunks
+confirm it: the tiny chunks were early (567 tokens at position 2055, 818 at 7360). So the default is
+`n_ubatch/2` through the bulk and `n_ubatch/8` in the last `n_ubatch` tokens. `LLAMA_CKPT_BREAK_MIN`
+overrides the bulk threshold (0 restores the old behaviour), `LLAMA_CKPT_BREAK_TAIL` the tail size.
+
+Measured on a 24,516-token conversation (`code-25k.json`), four axes via
+`docs/qfn-perf/tools/prefix_reuse.py`:
+
+| policy | cold | late-edit | late-edit reuse | append |
+|---|---|---|---|---|
+| old (`BREAK_MIN=0`) | 35,045 ms (699.6 t/s) | 6,326 ms | 83.1% | 2,312 ms (97.4%) |
+| flat 2048 | 32,314 ms (758.7) | 9,398 ms | 74.9% | 2,307 ms (97.4%) |
+| flat 4096 | 28,319 ms (**865.7**) | 11,161 ms | 66.6% | 2,306 ms (97.4%) |
+| **tail-aware (default)** | 31,276 ms (**783.9**) | **6,320 ms** | **83.1%** | 2,306 ms (97.4%) |
+
+**The tail-aware default is Pareto-dominant over the old behaviour** - better or equal on cold, late
+edit, reuse and append alike. Chunk count 12 -> 8. Flat 4096 is faster cold (+23.7%) but costs 4,835 ms
+on a late edit, so it is left as an opt-in.
+
+Two notes on method, both of which nearly produced a wrong conclusion:
+
+- **Cold prefill alone is not a valid score here.** The cheapest way to speed up a cold prefill is to
+  stop checkpointing, which costs 55x on an append. Any change in this area must report all four
+  axes, which is what `prefix_reuse.py` exists for.
+- **An early-message edit barely probes checkpoint granularity** - almost nothing before it is
+  reusable either way, so it showed 6.0% -> 0% and looked harmless. The *late* edit is the case that
+  coarser checkpoints actually cost, and it showed 83.1% -> 66.6% on the flat threshold. The first
+  version of this fix was measured only on the early edit and looked free.
+
+Flat chunk rates make the mechanism visible: the 1488-token chunk ran at 471 t/s and the 4380-token
+one at 998 t/s - identical expert traffic, more tokens to amortize it over.
+
+Still fragmenting, not addressed: the `checkpoint_offsets` rule (breaks at `n_total - (4 + n_ubatch)`
+and `n_total - 4`, `server-context.cpp:4520`) leaves 1286- and 627-token chunks at the tail. It exists
+so a checkpoint can be created near the prompt end, which decode resumption needs, so it is
+load-bearing; ~1900 tokens over 2 extra passes is the remaining headroom there.
+
+### Why a bigger expert cache cannot fix this (2026-12-03)
+
+Asked directly: why not keep the last used experts around? We do, and the server reports it:
+
+```
+ROCm0 MoE cache size = 5994.87 MiB for 40925.00 MiB of host experts
+large batches: 43788 experts copied from the cache, 24198.54 MiB
+```
+
+The cache is **5.85 GiB against a 40 GiB expert set (14.6%)** and served **24.2 GiB** from VRAM during
+this prefill, against ~190 GiB over PCIe — an 11% hit rate, i.e. almost exactly its share of the
+expert set.
+
+**Prefill has no temporal locality to cache.** With a large chunk every one of the 512 experts in each
+of the 48 layers is selected, and each is used *exactly once per layer per chunk*. A cache holding a
+fraction f of a working set that is 100% re-touched every pass returns f, and no replacement policy
+changes that, because nothing is reused within a pass. Total traffic is
+
+    n_chunks x expert_set x (1 - f)
+
+Check: (24.2 + 190) / 40 GiB = **~5.3 passes**, which is the chunk count. The cache sets the constant;
+**chunk count is the multiplier.**
+
+This explains a result that had looked backwards: **a bigger cache measures worse** — 11000 MiB gives
+724.8 t/s vs 2000 MiB at 760.4 t/s (fixed ub 4096). Cache size buys hit rate *linearly* but costs
+VRAM that shrinks the ubatch, which *multiplies* chunk count. The multiplier wins.
+
+**Corollary — this is why Strata borrows the expert cache for prefill.** During prefill the cache is
+near dead weight, so its VRAM is worth more as chunk size. `generate.cpp:1000` borrows the top
+expert-cache slots for prompt buffers via `Prefill::relayout` and refills them afterwards
+(`pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty()`). That is not an add-on optimization;
+it falls straight out of the arithmetic above. Porting it is the natural follow-up to the chunk fix.
+
+**Do not re-propose "cache more experts" for prefill.** It is the one intervention in this area that
+provably cannot work, because the prefill working set is the whole model.
+
 ### Design note: why the prefetch is tractable, and what it costs
 
 Overlapping means uploading layer N+1's experts while layer N computes. In general that is impossible
