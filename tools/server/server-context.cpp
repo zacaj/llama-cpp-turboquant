@@ -4444,6 +4444,10 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // how full this batch already is, so that a mid-prompt checkpoint break can require a
+                    // worthwhile chunk before it splits the prompt (see the break below)
+                    const int32_t n_batch_filled_start = batch.size();
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4491,7 +4495,47 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // Every prompt chunk re-uploads the whole expert set regardless of how many tokens
+                            // it carries (docs/qfn-perf/05): ~40 GiB of host experts, of which the MoE cache
+                            // covers only ~15%. So a break that leaves a nearly empty batch buys a checkpoint
+                            // at the price of a full pass over the experts. Chunks as small as 47 tokens were
+                            // measured, because the min-step guard below compares against the last *created*
+                            // checkpoint and a break does not always create one - two user messages close
+                            // together can therefore both break.
+                            //
+                            // Require a worthwhile chunk before splitting mid-prompt. The last user message
+                            // still always breaks, so the checkpoint that appended turns restore from (the
+                            // 97%-reuse case) is unaffected at any threshold.
+                            //
+                            // The threshold is not uniform, because the two costs are not distributed the
+                            // same way. A wasted pass over the experts costs the same wherever the chunk is,
+                            // but the *value* of a checkpoint is concentrated near the end of the prompt: a
+                            // divergent edit is almost always to a recent message, and reuse stops at the
+                            // last checkpoint at or before it. Measured chunk sizes bear this out - the tiny
+                            // chunks were early (567 tokens at position 2055, 818 at 7360) while the
+                            // checkpoints that a late edit restores from were in the last few thousand
+                            // tokens. So: coarse through the bulk, fine in the tail.
+                            //
+                            // LLAMA_CKPT_BREAK_MIN overrides the bulk threshold in tokens (0 restores the
+                            // old always-break behaviour), LLAMA_CKPT_BREAK_TAIL the size of the tail.
+                            static const int32_t break_min_env = []() {
+                                const char * e = getenv("LLAMA_CKPT_BREAK_MIN");
+                                return e ? (int32_t) atoi(e) : -1;
+                            }();
+                            static const int32_t break_tail_env = []() {
+                                const char * e = getenv("LLAMA_CKPT_BREAK_TAIL");
+                                return e ? (int32_t) atoi(e) : -1;
+                            }();
+
+                            const int32_t n_tail    = break_tail_env >= 0 ? break_tail_env : n_ubatch;
+                            const bool    in_tail   = pos > slot.task->n_tokens() - n_tail;
+                            const int32_t break_min = break_min_env >= 0 ? break_min_env
+                                                    : (in_tail ? n_ubatch/8 : n_ubatch/2);
+                            const bool    worth_it  = batch.size() - n_batch_filled_start >= break_min;
+
+                            if (pos == last_user_pos ||
+                                (worth_it && (checkpoints.empty() ||
+                                              pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step))) {
                                 break;
                             }
                         }
