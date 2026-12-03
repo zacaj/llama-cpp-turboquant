@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "Write a 600-word short story about a lighthouse keeper who discovers the light has been signalling to something out at sea."}], "max_tokens": 600, "chat_template_kwargs": {"enable_thinking": false}, "reasoning_effort": "none"}

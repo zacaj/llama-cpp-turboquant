@@ -1,0 +1,30 @@
+== h1-c10600
+ Gen tok/s : 67.78 Draft accept : 0.67647  code-nt
+ Gen tok/s : 41.98 Draft accept : 0.24709  prose-nt
+h1-c10600.log        warm  47.9 | code  56.6  52.1  52.7 | prose  49.1  46.6  46.5
+[34m1.47.404.871[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 1998066, misses = 418079 (418079 on the CPU), hit rate = 82.70%, uploaded = 0.00 MiB
+== h1-c11000
+ Gen tok/s : 71.29 Draft accept : 0.63274  code-nt
+ Gen tok/s : 43.97 Draft accept : 0.26375  prose-nt
+h1-c11000.log        warm  46.0 | code  53.7  49.3  48.9 | prose  54.9  45.2  44.9
+[34m1.45.947.192[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 2025631, misses = 380754 (380754 on the CPU), hit rate = 84.18%, uploaded = 0.00 MiB
+== h1-c11400
+ Gen tok/s : 73.07 Draft accept : 0.68175  code-nt
+ Gen tok/s : 44.59 Draft accept : 0.2684  prose-nt
+h1-c11400.log        warm  44.1 | code  50.9  47.3  47.7 | prose  47.2  44.6  46.3
+[34m1.41.062.817[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 2006298, misses = 340488 (340488 on the CPU), hit rate = 85.49%, uploaded = 0.00 MiB
+== h2-c10600
+ Gen tok/s : 64.03 Draft accept : 0.63704  code-nt
+ Gen tok/s : 44.52 Draft accept : 0.27067  prose-nt
+h2-c10600.log        warm  45.6 | code  52.8  53.6  63.6 | prose  50.6  44.8  46.6
+[34m1.49.319.458[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 1986202, misses = 376036 (376036 on the CPU), hit rate = 84.08%, uploaded = 0.00 MiB
+== h2-c11000
+ Gen tok/s : 73.1 Draft accept : 0.66616  code-nt
+ Gen tok/s : 41.4 Draft accept : 0.24896  prose-nt
+h2-c11000.log        warm  46.1 | code  51.1  48.1  51.5 | prose  48.7  44.6  47.7
+[34m1.48.073.800[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 2075683, misses = 382015 (382015 on the CPU), hit rate = 84.46%, uploaded = 0.00 MiB
+== h2-c11400
+ Gen tok/s : 79.14 Draft accept : 0.68118  code-nt
+ Gen tok/s : 45.22 Draft accept : 0.25872  prose-nt
+h2-c11400.log        warm  46.4 | code  54.2  46.9  48.0 | prose  47.2  44.5  44.5
+[34m1.44.549.386[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 2040945, misses = 343342 (343342 on the CPU), hit rate = 85.60%, uploaded = 0.00 MiB

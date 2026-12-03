@@ -1,0 +1,314 @@
+[33mdiff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h[m
+[33mindex afb86338a..0e2e4a130 100644[m
+[33m--- a/ggml/include/ggml-backend.h[m
+[33m+++ b/ggml/include/ggml-backend.h[m
+[35m@@ -378,6 +378,8 @@[m [mextern "C" {[m
+     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);[m
+     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);[m
+     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);[m
+[32m+[m[32m    // GGML_SCHED_BATCH_INPUTS=2: the user input copies are not waited for; call this before overwriting the inputs[m
+[32m+[m[32m    GGML_API void                 ggml_backend_sched_wait_input_copies(ggml_backend_sched_t sched);[m
+ [m
+     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.[m
+     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.[m
+[33mdiff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp[m
+[33mindex d598ca3d8..271d95adb 100644[m
+[33m--- a/ggml/src/ggml-backend.cpp[m
+[33m+++ b/ggml/src/ggml-backend.cpp[m
+[35m@@ -1184,6 +1184,9 @@[m [mstruct ggml_backend_sched_split {[m
+ };[m
+ [m
+ struct ggml_backend_sched {[m
+[32m+[m[32m    // GGML_SCHED_BATCH_INPUTS=2: per backend, an event recorded after the last user input copies[m
+[32m+[m[32m    ggml_backend_event_t input_copy_events[GGML_SCHED_MAX_BACKENDS] = {};[m
+[32m+[m[32m    bool                 input_copy_pending[GGML_SCHED_MAX_BACKENDS] = {};[m
+     bool is_reset; // true if the scheduler has been reset since the last graph split[m
+     bool is_alloc;[m
+ [m
+[35m@@ -2124,14 +2127,24 @@[m [mstatic void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm[m
+         return;[m
+     }[m
+ [m
+[32m+[m[32m    // without events, a copy callback that takes the input orders its copies on the split backend itself: the host does not wait[m
+[32m+[m[32m    // for the split backend here, so it can launch the graph of the split while the copies run (GGML_SCHED_CALLBACK_SYNC=1: wait)[m
+[32m+[m[32m    static const bool callback_sync = getenv("GGML_SCHED_CALLBACK_SYNC") != nullptr;[m
+[32m+[m[32m    const bool callback  = sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input);[m
+[32m+[m[32m    const bool no_events = sched->events[split_backend_id][sched->cur_copy] == NULL;[m
+[32m+[m[32m    if (callback && no_events && !callback_sync &&[m
+[32m+[m[32m        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m
+     // wait for the split backend to finish using the input before overwriting it[m
+[31m-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {[m
+[32m+[m[32m    if (!no_events) {[m
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);[m
+     } else {[m
+         ggml_backend_synchronize(split_backend);[m
+     }[m
+ [m
+[31m-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&[m
+[32m+[m[32m    if (callback && (!no_events || callback_sync) &&[m
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {[m
+         return;[m
+     }[m
+[35m@@ -2231,10 +2244,91 @@[m [mstatic enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s[m
+             }[m
+         }[m
+ [m
+[32m+[m[32m        // GGML_SCHED_BATCH_INPUTS (ported from tandem.cpp): copy a split's host inputs together instead of a full wait for[m
+[32m+[m[32m        // the split backend and a blocking copy per input[m
+[32m+[m[32m        //   1: the flagged user inputs, one wait for the split backend before the copies and one after[m
+[32m+[m[32m        //   2: every non-weight input in host memory, no wait: the copies queue behind the backend's previous work, and the[m
+[32m+[m[32m        //      host waits on an event (ggml_backend_sched_wait_input_copies) before it writes the inputs again[m
+[32m+[m[32m        //   3: as 2, but packed into one upload when the backend can (CUDA/HIP: one H2D copy from a pinned staging slot plus[m
+[32m+[m[32m        //      one scatter kernel); the host data is staged at once, so nothing is left to wait for[m
+[32m+[m[32m        static const int  batch_mode   = getenv("GGML_SCHED_BATCH_INPUTS") ? atoi(getenv("GGML_SCHED_BATCH_INPUTS")) : 0;[m
+[32m+[m[32m        static const bool batch_inputs = batch_mode > 0;[m
+[32m+[m[32m        static const bool no_wait      = batch_mode >= 2;[m
+[32m+[m[32m        static const bool packed       = batch_mode == 3;[m
+[32m+[m[32m        static const bool input_only   = getenv("GGML_SCHED_BATCH_INPUT_ONLY") != nullptr; // TEMP debug[m
+[32m+[m[32m        auto batched = [&](struct ggml_tensor * input) {[m
+[32m+[m[32m            return input->buffer && ggml_backend_buffer_is_host(input->buffer) && !ggml_backend_sched_is_host_weight(input) &&[m
+[32m+[m[32m                   sched->hv_tensor_requires_copy[hash_id(input)] && ((no_wait && !input_only) || (input->flags & GGML_TENSOR_FLAG_INPUT));[m
+[32m+[m[32m        };[m
+[32m+[m[32m        bool user_done = false;[m
+[32m+[m[32m        if (batch_inputs && split_backend->iface.set_tensor_async != NULL) {[m
+[32m+[m[32m            int n_user = 0;[m
+[32m+[m[32m            for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                n_user += batched(split->inputs[input_id]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (no_wait && sched->input_copy_events[split_backend_id] == NULL) {[m
+[32m+[m[32m                ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);[m
+[32m+[m[32m                sched->input_copy_events[split_backend_id] = dev ? ggml_backend_event_new(dev) : NULL;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            typedef bool (*set_packed_t)(ggml_backend_t, int, ggml_tensor * const *, const void * const *, const size_t *);[m
+[32m+[m[32m            set_packed_t set_packed = nullptr;[m
+[32m+[m[32m            if (packed && n_user > 1) {[m
+[32m+[m[32m                ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);[m
+[32m+[m[32m                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;[m
+[32m+[m[32m                set_packed = reg ? (set_packed_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_tensors_packed") : nullptr;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (set_packed) {[m
+[32m+[m[32m                static thread_local std::vector<ggml_tensor *> dst;[m
+[32m+[m[32m                static thread_local std::vector<const void *>  src;[m
+[32m+[m[32m                static thread_local std::vector<size_t>        nb;[m
+[32m+[m[32m                dst.clear(); src.clear(); nb.clear();[m
+[32m+[m[32m                for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                    struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m                    if (batched(input)) {[m
+[32m+[m[32m                        dst.push_back(tensor_copy(input, split_backend_id, sched->cur_copy));[m
+[32m+[m[32m                        src.push_back(input->data);[m
+[32m+[m[32m                        nb.push_back(ggml_nbytes(input));[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                user_done = set_packed(split_backend, (int) dst.size(), dst.data(), src.data(), nb.data());[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (user_done) {[m
+[32m+[m[32m                // staged by the host already: nothing to wait for before the inputs are written again[m
+[32m+[m[32m            } else if (n_user > 1 && no_wait && sched->input_copy_events[split_backend_id] != NULL) {[m
+[32m+[m[32m                for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                    struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m                    if (batched(input)) {[m
+[32m+[m[32m                        ggml_backend_tensor_set_async(split_backend, tensor_copy(input, split_backend_id, sched->cur_copy), input->data, 0, ggml_nbytes(input));[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                ggml_backend_event_record(sched->input_copy_events[split_backend_id], split_backend);[m
+[32m+[m[32m                sched->input_copy_pending[split_backend_id] = true;[m
+[32m+[m[32m                user_done = true;[m
+[32m+[m[32m            } else if (n_user > 1) {[m
+[32m+[m[32m                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {[m
+[32m+[m[32m                    ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    ggml_backend_synchronize(split_backend);[m
+[32m+[m[32m                }[m
+[32m+[m[32m                for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                    struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m                    if (batched(input)) {[m
+[32m+[m[32m                        ggml_backend_tensor_set_async(split_backend, tensor_copy(input, split_backend_id, sched->cur_copy), input->data, 0, ggml_nbytes(input));[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                // the host may overwrite the inputs once this returns[m
+[32m+[m[32m                ggml_backend_synchronize(split_backend);[m
+[32m+[m[32m                user_done = true;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m
+         // copy the input tensors to the split backend[m
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split[m
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+             struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m            if (user_done && batched(input)) {[m
+[32m+[m[32m                continue;[m
+[32m+[m[32m            }[m
+             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {[m
+                 ggml_backend_sched_copy_input(sched, split, input);[m
+             }[m
+[35m@@ -2381,6 +2475,9 @@[m [mvoid ggml_backend_sched_free(ggml_backend_sched_t sched) {[m
+             ggml_backend_event_free(sched->events[b][c]);[m
+         }[m
+         ggml_backend_event_free(sched->prefetch_events[b]);[m
+[32m+[m[32m        if (sched->input_copy_events[b] != NULL) {[m
+[32m+[m[32m            ggml_backend_event_free(sched->input_copy_events[b]);[m
+[32m+[m[32m        }[m
+     }[m
+     ggml_gallocr_free(sched->galloc);[m
+     ggml_free(sched->ctx);[m
+[35m@@ -2487,6 +2584,16 @@[m [menum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch[m
+     return ggml_backend_sched_compute_splits(sched);[m
+ }[m
+ [m
+[32m+[m[32mvoid ggml_backend_sched_wait_input_copies(ggml_backend_sched_t sched) {[m
+[32m+[m[32m    GGML_ASSERT(sched);[m
+[32m+[m[32m    for (int i = 0; i < sched->n_backends; i++) {[m
+[32m+[m[32m        if (sched->input_copy_pending[i]) {[m
+[32m+[m[32m            ggml_backend_event_synchronize(sched->input_copy_events[i]);[m
+[32m+[m[32m            sched->input_copy_pending[i] = false;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {[m
+     GGML_ASSERT(sched);[m
+     for (int i = 0; i < sched->n_backends; i++) {[m
+[33mdiff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh[m
+[33mindex b42e6f17f..726421d53 100644[m
+[33m--- a/ggml/src/ggml-cuda/common.cuh[m
+[33m+++ b/ggml/src/ggml-cuda/common.cuh[m
+[35m@@ -1442,6 +1442,12 @@[m [mstruct ggml_backend_cuda_context {[m
+     std::string name;[m
+     cudaEvent_t copy_event = nullptr;[m
+ [m
+[32m+[m[32m    // GGML_SCHED_BATCH_INPUTS=3: packed input uploads (ggml_backend_cuda_set_tensors_packed), two pinned/device slots[m
+[32m+[m[32m    char *      pack_host[2] = {};[m
+[32m+[m[32m    char *      pack_dev[2]  = {};[m
+[32m+[m[32m    cudaEvent_t pack_ev[2]   = {};[m
+[32m+[m[32m    int         pack_i       = 0;[m
+[32m+[m
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};[m
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};[m
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};[m
+[33mdiff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu[m
+[33mindex ce5bd7fbc..feadaf795 100644[m
+[33m--- a/ggml/src/ggml-cuda/ggml-cuda.cu[m
+[33m+++ b/ggml/src/ggml-cuda/ggml-cuda.cu[m
+[35m@@ -472,6 +472,20 @@[m [mstatic ggml_cuda_device_info ggml_cuda_init() {[m
+         }[m
+ [m
+ #endif  // defined(GGML_USE_HIP)[m
+[32m+[m
+[32m+[m[32m        // GGML_CUDA_SPIN=1: spin in synchronize calls on every device (as Strata does), no wake-up latency after the wait[m
+[32m+[m[32m        static const bool spin_all = getenv("GGML_CUDA_SPIN") != nullptr && atoi(getenv("GGML_CUDA_SPIN")) != 0;[m
+[32m+[m[32m        if (spin_all) {[m
+[32m+[m[32m            CUDA_CHECK(cudaSetDevice(physical_id));[m
+[32m+[m[32m#if defined(GGML_USE_HIP)[m
+[32m+[m[32m            if (hipSetDeviceFlags(hipDeviceScheduleSpin) != hipSuccess) {[m
+[32m+[m[32m                (void) hipGetLastError();[m
+[32m+[m[32m                GGML_LOG_WARN("%s: GGML_CUDA_SPIN: could not set spin scheduling on device %d\n", __func__, id);[m
+[32m+[m[32m            }[m
+[32m+[m[32m#else[m
+[32m+[m[32m            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));[m
+[32m+[m[32m#endif[m
+[32m+[m[32m        }[m
+     }[m
+ [m
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)[m
+[35m@@ -996,6 +1010,18 @@[m [mggml_backend_cuda_context::~ggml_backend_cuda_context() {[m
+     if (copy_event != nullptr) {[m
+         CUDA_CHECK(cudaEventDestroy(copy_event));[m
+     }[m
+[32m+[m[32m    for (int k = 0; k < 2; ++k) {[m
+[32m+[m[32m        if (pack_ev[k] != nullptr) {[m
+[32m+[m[32m            CUDA_CHECK(cudaEventSynchronize(pack_ev[k]));[m
+[32m+[m[32m            CUDA_CHECK(cudaEventDestroy(pack_ev[k]));[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (pack_host[k] != nullptr) {[m
+[32m+[m[32m            CUDA_CHECK(cudaFreeHost(pack_host[k]));[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (pack_dev[k] != nullptr) {[m
+[32m+[m[32m            CUDA_CHECK(cudaFree(pack_dev[k]));[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {[m
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {[m
+             if (streams[i][j] != nullptr) {[m
+[35m@@ -3243,6 +3269,69 @@[m [mstatic void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens[m
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));[m
+ }[m
+ [m
+[32m+[m[32m// GGML_SCHED_BATCH_INPUTS=3 (ported from tandem.cpp): packed upload of many small host inputs. The host packs them, with a[m
+[32m+[m[32m// descriptor table, into a pinned staging slot; one H2D copy moves the slot and one kernel scatters it to the tensors.[m
+[32m+[m[32m// Returns false (nothing queued) when it does not apply.[m
+[32m+[m[32mstruct ggml_cuda_pack_desc { char * dst; uint32_t off; uint32_t n; };[m
+[32m+[m[32mstatic constexpr size_t GGML_CUDA_PACK_CAP = 4u << 20;[m
+[32m+[m
+[32m+[m[32mstatic __global__ void k_unpack_inputs(const char * __restrict__ stage, const ggml_cuda_pack_desc * __restrict__ desc) {[m
+[32m+[m[32m    const ggml_cuda_pack_desc d = desc[blockIdx.x];[m
+[32m+[m[32m    const char * src = stage + d.off;[m
+[32m+[m[32m    uint32_t i = 0;[m
+[32m+[m[32m    if ((((uintptr_t) d.dst) & 15) == 0) {[m
+[32m+[m[32m        for (i = 16*threadIdx.x; i + 16 <= d.n; i += 16*blockDim.x) {[m
+[32m+[m[32m            *(int4 *) (d.dst + i) = *(const int4 *) (src + i);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        i = d.n & ~15u;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (uint32_t j = i + threadIdx.x; j < d.n; j += blockDim.x) {[m
+[32m+[m[32m        d.dst[j] = src[j];[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mstatic bool ggml_backend_cuda_set_tensors_packed(ggml_backend_t backend, int n, ggml_tensor * const * dst, const void * const * src,[m
+[32m+[m[32m        const size_t * size) {[m
+[32m+[m[32m    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;[m
+[32m+[m[32m    const size_t hdr = ((size_t) n*sizeof(ggml_cuda_pack_desc) + 15) & ~(size_t) 15;[m
+[32m+[m[32m    size_t total = hdr;[m
+[32m+[m[32m    for (int i = 0; i < n; ++i) {[m
+[32m+[m[32m        ggml_backend_buffer_t buf = dst[i]->view_src ? dst[i]->view_src->buffer : dst[i]->buffer;[m
+[32m+[m[32m        if (buf == nullptr || buf->buft != ggml_backend_cuda_buffer_type(ctx->device) || size[i] > UINT32_MAX) {[m
+[32m+[m[32m            return false;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        total += (size[i] + 15) & ~(size_t) 15;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (n <= 0 || total > GGML_CUDA_PACK_CAP) {[m
+[32m+[m[32m        return false;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    ggml_cuda_set_device(ctx->device);[m
+[32m+[m[32m    const int k = ctx->pack_i;[m
+[32m+[m[32m    if (ctx->pack_host[k] == nullptr) {[m
+[32m+[m[32m        CUDA_CHECK(cudaMallocHost((void **) &ctx->pack_host[k], GGML_CUDA_PACK_CAP));[m
+[32m+[m[32m        CUDA_CHECK(cudaMalloc((void **) &ctx->pack_dev[k], GGML_CUDA_PACK_CAP));[m
+[32m+[m[32m        CUDA_CHECK(cudaEventCreateWithFlags(&ctx->pack_ev[k], cudaEventDisableTiming));[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        // the slot's previous copy has to be done before the host writes it again (normally long ago)[m
+[32m+[m[32m        CUDA_CHECK(cudaEventSynchronize(ctx->pack_ev[k]));[m
+[32m+[m[32m    }[m
+[32m+[m[32m    char * h = ctx->pack_host[k];[m
+[32m+[m[32m    ggml_cuda_pack_desc * desc = (ggml_cuda_pack_desc *) h;[m
+[32m+[m[32m    size_t off = hdr;[m
+[32m+[m[32m    for (int i = 0; i < n; ++i) {[m
+[32m+[m[32m        desc[i] = { (char *) dst[i]->data, (uint32_t) off, (uint32_t) size[i] };[m
+[32m+[m[32m        memcpy(h + off, src[i], size[i]);[m
+[32m+[m[32m        off += (size[i] + 15) & ~(size_t) 15;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    cudaStream_t stream = ctx->stream();[m
+[32m+[m[32m    CUDA_CHECK(cudaMemcpyAsync(ctx->pack_dev[k], h, total, cudaMemcpyHostToDevice, stream));[m
+[32m+[m[32m    CUDA_CHECK(cudaEventRecord(ctx->pack_ev[k], stream));[m
+[32m+[m[32m    k_unpack_inputs<<<n, 128, 0, stream>>>(ctx->pack_dev[k], (const ggml_cuda_pack_desc *) ctx->pack_dev[k]);[m
+[32m+[m[32m    CUDA_CHECK(cudaGetLastError());[m
+[32m+[m[32m    ctx->pack_i ^= 1;[m
+[32m+[m[32m    return true;[m
+[32m+[m[32m}[m
+[32m+[m
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {[m
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;[m
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;[m
+[35m@@ -7778,6 +7867,9 @@[m [mstatic void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con[m
+     if (strcmp(name, "ggml_cuda_tqp_encode") == 0) {[m
+         return (void *)ggml_cuda_tqp_encode;[m
+     }[m
+[32m+[m[32m    if (strcmp(name, "ggml_backend_set_tensors_packed") == 0) {[m
+[32m+[m[32m        return (void *)ggml_backend_cuda_set_tensors_packed;[m
+[32m+[m[32m    }[m
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {[m
+         return (void *)ggml_backend_cuda_comm_init;[m
+     }[m

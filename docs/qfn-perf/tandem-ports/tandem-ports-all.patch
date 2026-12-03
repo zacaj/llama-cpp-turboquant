@@ -1,0 +1,668 @@
+[33mdiff --git a/common/speculative.cpp b/common/speculative.cpp[m
+[33mindex 52703bd06..dde940373 100644[m
+[33m--- a/common/speculative.cpp[m
+[33m+++ b/common/speculative.cpp[m
+[35m@@ -2168,6 +2168,53 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+     int32_t n_batch_tgt = 0;[m
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows[m
+ [m
+[32m+[m[32m    // LLAMA_MTP_DEFER=1 (ported from tandem.cpp, device rows here): process() does not decode the catch-up batch; it keeps its[m
+[32m+[m[32m    // tokens and their target h rows until accept() knows how many drafts were taken, and the next draft() decodes only the[m
+[32m+[m[32m    // kept tokens, together with its first step (one draft decode per round instead of two). The rows are read in place, so[m
+[32m+[m[32m    // the stash has to be decoded before the next target decode overwrites them: only verify-sized batches are deferred[m
+[32m+[m[32m    struct mtp_stash {[m
+[32m+[m[32m        std::vector<llama_token> tok;[m
+[32m+[m[32m        std::vector<llama_pos>   pos;[m
+[32m+[m[32m        std::vector<int32_t>     row;[m
+[32m+[m[32m    };[m
+[32m+[m[32m    bool defer = false;[m
+[32m+[m[32m    std::vector<mtp_stash> stash;     // [n_seq][m
+[32m+[m[32m    std::vector<int32_t>   draft_row; // [n_seq] device row of the first draft step's h (the accepted verify row)[m
+[32m+[m
+[32m+[m[32m    int64_t n_stash_flush_process = 0; // stashes decoded by process() because no draft() came in between[m
+[32m+[m[32m    int32_t stash_row0(llama_seq_id s) const { return n_batch_tgt + (int32_t) llama_n_seq_max(params.ctx_tgt) + s*LLAMA_NEXTN_STASH_ROWS; }[m
+[32m+[m
+[32m+[m[32m    bool stash_empty() const {[m
+[32m+[m[32m        for (const auto & st : stash) {[m
+[32m+[m[32m            if (!st.tok.empty()) {[m
+[32m+[m[32m                return false;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        return true;[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    // decode the stash on its own (no outputs)[m
+[32m+[m[32m    bool flush_stash() {[m
+[32m+[m[32m        if (stash_empty()) {[m
+[32m+[m[32m            return true;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        batch.clear();[m
+[32m+[m[32m        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {[m
+[32m+[m[32m            const auto & st = stash[seq_id];[m
+[32m+[m[32m            for (size_t k = 0; k < st.tok.size(); ++k) {[m
+[32m+[m[32m                const int32_t idx = batch.add(st.tok[k], st.pos[k], seq_id, false);[m
+[32m+[m[32m                batch.set_embd_state_row(idx, st.row[k]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        stash.assign(n_seq, {});[m
+[32m+[m[32m        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());[m
+[32m+[m[32m        if (rc != 0) {[m
+[32m+[m[32m            SPC_ERR("llama_process(ctx_dft) for the deferred batch failed rc=%d\n", (int) rc);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        batch.clear();[m
+[32m+[m[32m        return rc == 0;[m
+[32m+[m[32m    }[m
+[32m+[m
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)[m
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)[m
+         , params(params.draft)[m
+[35m@@ -2255,6 +2302,13 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+             }[m
+         }[m
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");[m
+[32m+[m
+[32m+[m[32m        defer = dev_rows && getenv("LLAMA_MTP_DEFER") != nullptr && atoi(getenv("LLAMA_MTP_DEFER")) != 0;[m
+[32m+[m[32m        stash.assign(n_seq, {});[m
+[32m+[m[32m        draft_row.assign(n_seq, -1);[m
+[32m+[m[32m        if (defer) {[m
+[32m+[m[32m            SPC_TRC("%s", "- deferred catch-up decode (LLAMA_MTP_DEFER)\n");[m
+[32m+[m[32m        }[m
+     }[m
+ [m
+     ~common_speculative_impl_draft_mtp() override {[m
+[35m@@ -2279,6 +2333,11 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+         // reset here rather than per round, or two identical requests differ[m
+         common_sampler_reset(smpls[seq_id].get());[m
+ [m
+[32m+[m[32m        // a deferred catch-up of the previous request: its rows are stale by now[m
+[32m+[m[32m        if (defer) {[m
+[32m+[m[32m            stash[seq_id] = {};[m
+[32m+[m[32m        }[m
+[32m+[m
+         const int32_t N = (int32_t) prompt.size();[m
+         if (N <= 0) {[m
+             return;[m
+[35m@@ -2327,6 +2386,36 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+ [m
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);[m
+ [m
+[32m+[m[32m        // no draft() since the previous batch (e.g. a reused partial draft): its stash rows were copied to the stash[m
+[32m+[m[32m        // region of h_nextn, so decode it now, before this batch's catch-up[m
+[32m+[m[32m        if (defer && !stash_empty()) {[m
+[32m+[m[32m            // only a stash that ends right before this batch's tokens of its sequence (a new prompt starts elsewhere)[m
+[32m+[m[32m            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {[m
+[32m+[m[32m                auto & st = stash[s];[m
+[32m+[m[32m                if (st.tok.empty()) {[m
+[32m+[m[32m                    continue;[m
+[32m+[m[32m                }[m
+[32m+[m[32m                bool next = false;[m
+[32m+[m[32m                for (int k = 0; k < n_tokens; ++k) {[m
+[32m+[m[32m                    if (batch_in.tokens[k].seq_id == s) {[m
+[32m+[m[32m                        next = batch_in.tokens[k].pos[0] == st.pos.back() + 1;[m
+[32m+[m[32m                        break;[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                if (!next) {[m
+[32m+[m[32m                    st = {};[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (defer && !stash_empty()) {[m
+[32m+[m[32m            if (++n_stash_flush_process % 50 == 1) { SPC_WRN("deferred stash decoded by process(): %lld\n", (long long) n_stash_flush_process); } // TEMP[m
+[32m+[m[32m            if (!flush_stash()) {[m
+[32m+[m[32m                return false;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        const bool use_defer = defer && dev_rows && !batch_in.has_embd() && n_tokens <= this->params.n_max + 1 &&[m
+[32m+[m[32m                               n_tokens <= LLAMA_NEXTN_STASH_ROWS;[m
+[32m+[m
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode[m
+         if (!is_mem_shared) {[m
+             {[m
+[35m@@ -2357,6 +2446,32 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+                 }[m
+             }[m
+ [m
+[32m+[m[32m            if (use_defer) {[m
+[32m+[m[32m                // the rows are copied into the stash region of seq_id (row 0: the pending row, then the batch rows[m
+[32m+[m[32m                // k - 1), which the next target decode does not overwrite[m
+[32m+[m[32m                std::vector<int32_t> k_beg(n_seq, -1), k_end(n_seq, -1);[m
+[32m+[m[32m                for (int k = 0; k < n_tokens; ++k) {[m
+[32m+[m[32m                    const auto & t = batch_in.tokens[k];[m
+[32m+[m[32m                    auto & st = stash[t.seq_id];[m
+[32m+[m[32m                    const int32_t base = stash_row0(t.seq_id);[m
+[32m+[m[32m                    st.tok.push_back(t.id);[m
+[32m+[m[32m                    st.pos.push_back(t.pos[0]);[m
+[32m+[m[32m                    st.row.push_back(base + (int32_t) st.row.size());[m
+[32m+[m[32m                    if (k_beg[t.seq_id] < 0) { k_beg[t.seq_id] = k; }[m
+[32m+[m[32m                    k_end[t.seq_id] = k + 1;[m
+[32m+[m[32m                }[m
+[32m+[m[32m                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {[m
+[32m+[m[32m                    if (k_beg[s] < 0) {[m
+[32m+[m[32m                        continue;[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                    GGML_ASSERT(k_beg[s] == i_batch_beg[s] && k_end[s] - k_beg[s] == (int) stash[s].tok.size());[m
+[32m+[m[32m                    llama_copy_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + s, stash_row0(s), 1);[m
+[32m+[m[32m                    if (k_end[s] - k_beg[s] > 1) {[m
+[32m+[m[32m                        llama_copy_embeddings_nextn_rows(ctx_tgt, k_beg[s], stash_row0(s) + 1, k_end[s] - k_beg[s] - 1);[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m
+             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);[m
+ [m
+             for (int k = 0; k < n_tokens; ++k) {[m
+[35m@@ -2384,7 +2499,7 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+             auto * mem_dft = llama_get_memory(ctx_dft);[m
+ [m
+             bool ok = true;[m
+[31m-            for (int head = 0; head < n_mtp_layers; ++head) {[m
+[32m+[m[32m            for (int head = 0; head < (use_defer ? 0 : n_mtp_layers); ++head) {[m
+                 if (chain_heads) {[m
+                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544[m
+                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {[m
+[35m@@ -2436,6 +2551,7 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+             if (dev_rows) {[m
+                 // the rows stay on the device until the next target decode, only the pending row comes to the host[m
+                 verify_row0[seq_id] = h_offset;[m
+[32m+[m[32m                draft_row[seq_id]   = h_offset + h_rows - 1;[m
+                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());[m
+                 continue;[m
+             }[m
+[35m@@ -2457,6 +2573,29 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+     void draft(common_speculative_draft_params_vec & dparams) override {[m
+         auto & ctx_dft = params.ctx_dft;[m
+ [m
+[32m+[m[32m        // LLAMA_MTP_DEFER: a stash that does not end right before the draft position, or would not fit one batch with the[m
+[32m+[m[32m        // draft tokens, is decoded on its own first; otherwise it goes into the first step's batch[m
+[32m+[m[32m        bool merge = false;[m
+[32m+[m[32m        if (defer && !stash_empty()) {[m
+[32m+[m[32m            size_t n_stash = 0;[m
+[32m+[m[32m            for (const auto & st : stash) { n_stash += st.tok.size(); }[m
+[32m+[m[32m            bool flush = n_stash + n_seq > (size_t) llama_n_batch(ctx_dft);[m
+[32m+[m[32m            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && !flush; ++seq_id) {[m
+[32m+[m[32m                const auto & st = stash[seq_id];[m
+[32m+[m[32m                flush = !st.tok.empty() && (!dparams[seq_id].drafting || st.pos.back() + 1 != dparams[seq_id].pos0 || draft_row[seq_id] < 0);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (flush) {[m
+[32m+[m[32m                flush_stash();[m
+[32m+[m[32m            } else {[m
+[32m+[m[32m                merge = true;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        std::vector<mtp_stash> hold;[m
+[32m+[m[32m        if (merge) {[m
+[32m+[m[32m            hold.swap(stash);[m
+[32m+[m[32m            stash.assign(n_seq, {});[m
+[32m+[m[32m        }[m
+[32m+[m
+         batch.clear();[m
+ [m
+         // keep track of which sequences are still drafting[m
+[35m@@ -2487,8 +2626,21 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+                 common_sampler_reset(smpls[seq_id].get());[m
+             }[m
+ [m
+[32m+[m[32m            if (merge) {[m
+[32m+[m[32m                // the kept catch-up tokens, then the first draft token, all with their h read from the target's rows[m
+[32m+[m[32m                const auto & st = hold[seq_id];[m
+[32m+[m[32m                for (size_t k = 0; k < st.tok.size(); ++k) {[m
+[32m+[m[32m                    const int32_t j = batch.add(st.tok[k], st.pos[k], seq_id, false);[m
+[32m+[m[32m                    batch.set_embd_state_row(j, st.row[k]);[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);[m
+[31m-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });[m
+[32m+[m[32m            if (merge) {[m
+[32m+[m[32m                batch.set_embd_state_row(idx, draft_row[seq_id]);[m
+[32m+[m[32m            } else {[m
+[32m+[m[32m                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });[m
+[32m+[m[32m            }[m
+ [m
+             i_last[seq_id] = idx;[m
+ [m
+[35m@@ -2549,7 +2701,10 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;[m
+ [m
+                 // only collect very high-confidence draft tokens[m
+[31m-                if (cur_p->data[0].p < params.p_min) {[m
+[32m+[m[32m                // LLAMA_MTP_PMIN_FLOOR=k: the cut applies only once k drafts exist (Strata always verifies at least one[m
+[32m+[m[32m                // draft); a round without drafts is a plain 1-token decode[m
+[32m+[m[32m                static const size_t pmin_floor = getenv("LLAMA_MTP_PMIN_FLOOR") ? (size_t) atoi(getenv("LLAMA_MTP_PMIN_FLOOR")) : 0;[m
+[32m+[m[32m                if (cur_p->data[0].p < params.p_min && dparams.at(seq_id).result->size() >= pmin_floor) {[m
+                     drafting[seq_id] = false;[m
+                     n_drafting--;[m
+ [m
+[35m@@ -2631,7 +2786,18 @@[m [mstruct common_speculative_impl_draft_mtp : public common_speculative_impl {[m
+         }[m
+ [m
+         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);[m
+[32m+[m
+[32m+[m[32m        // the deferred catch-up only needs the sampled token and the accepted drafts[m
+[32m+[m[32m        auto & st = stash[seq_id];[m
+[32m+[m[32m        if (defer && !st.tok.empty()) {[m
+[32m+[m[32m            const size_t keep = std::min(st.tok.size(), (size_t) n_accepted + 1);[m
+[32m+[m[32m            st.tok.resize(keep);[m
+[32m+[m[32m            st.pos.resize(keep);[m
+[32m+[m[32m            st.row.resize(keep);[m
+[32m+[m[32m        }[m
+[32m+[m
+         if (dev_rows) {[m
+[32m+[m[32m            draft_row[seq_id] = verify_row0[seq_id] + i_h;[m
+             // process() already fetched the last row[m
+             if (i_h != n_rows - 1) {[m
+                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());[m
+[33mdiff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h[m
+[33mindex afb86338a..0e2e4a130 100644[m
+[33m--- a/ggml/include/ggml-backend.h[m
+[33m+++ b/ggml/include/ggml-backend.h[m
+[35m@@ -378,6 +378,8 @@[m [mextern "C" {[m
+     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);[m
+     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);[m
+     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);[m
+[32m+[m[32m    // GGML_SCHED_BATCH_INPUTS=2: the user input copies are not waited for; call this before overwriting the inputs[m
+[32m+[m[32m    GGML_API void                 ggml_backend_sched_wait_input_copies(ggml_backend_sched_t sched);[m
+ [m
+     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.[m
+     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.[m
+[33mdiff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp[m
+[33mindex d598ca3d8..271d95adb 100644[m
+[33m--- a/ggml/src/ggml-backend.cpp[m
+[33m+++ b/ggml/src/ggml-backend.cpp[m
+[35m@@ -1184,6 +1184,9 @@[m [mstruct ggml_backend_sched_split {[m
+ };[m
+ [m
+ struct ggml_backend_sched {[m
+[32m+[m[32m    // GGML_SCHED_BATCH_INPUTS=2: per backend, an event recorded after the last user input copies[m
+[32m+[m[32m    ggml_backend_event_t input_copy_events[GGML_SCHED_MAX_BACKENDS] = {};[m
+[32m+[m[32m    bool                 input_copy_pending[GGML_SCHED_MAX_BACKENDS] = {};[m
+     bool is_reset; // true if the scheduler has been reset since the last graph split[m
+     bool is_alloc;[m
+ [m
+[35m@@ -2124,14 +2127,24 @@[m [mstatic void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm[m
+         return;[m
+     }[m
+ [m
+[32m+[m[32m    // without events, a copy callback that takes the input orders its copies on the split backend itself: the host does not wait[m
+[32m+[m[32m    // for the split backend here, so it can launch the graph of the split while the copies run (GGML_SCHED_CALLBACK_SYNC=1: wait)[m
+[32m+[m[32m    static const bool callback_sync = getenv("GGML_SCHED_CALLBACK_SYNC") != nullptr;[m
+[32m+[m[32m    const bool callback  = sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input);[m
+[32m+[m[32m    const bool no_events = sched->events[split_backend_id][sched->cur_copy] == NULL;[m
+[32m+[m[32m    if (callback && no_events && !callback_sync &&[m
+[32m+[m[32m        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {[m
+[32m+[m[32m        return;[m
+[32m+[m[32m    }[m
+[32m+[m
+     // wait for the split backend to finish using the input before overwriting it[m
+[31m-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {[m
+[32m+[m[32m    if (!no_events) {[m
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);[m
+     } else {[m
+         ggml_backend_synchronize(split_backend);[m
+     }[m
+ [m
+[31m-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&[m
+[32m+[m[32m    if (callback && (!no_events || callback_sync) &&[m
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {[m
+         return;[m
+     }[m
+[35m@@ -2231,10 +2244,91 @@[m [mstatic enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s[m
+             }[m
+         }[m
+ [m
+[32m+[m[32m        // GGML_SCHED_BATCH_INPUTS (ported from tandem.cpp): copy a split's host inputs together instead of a full wait for[m
+[32m+[m[32m        // the split backend and a blocking copy per input[m
+[32m+[m[32m        //   1: the flagged user inputs, one wait for the split backend before the copies and one after[m
+[32m+[m[32m        //   2: every non-weight input in host memory, no wait: the copies queue behind the backend's previous work, and the[m
+[32m+[m[32m        //      host waits on an event (ggml_backend_sched_wait_input_copies) before it writes the inputs again[m
+[32m+[m[32m        //   3: as 2, but packed into one upload when the backend can (CUDA/HIP: one H2D copy from a pinned staging slot plus[m
+[32m+[m[32m        //      one scatter kernel); the host data is staged at once, so nothing is left to wait for[m
+[32m+[m[32m        static const int  batch_mode   = getenv("GGML_SCHED_BATCH_INPUTS") ? atoi(getenv("GGML_SCHED_BATCH_INPUTS")) : 0;[m
+[32m+[m[32m        static const bool batch_inputs = batch_mode > 0;[m
+[32m+[m[32m        static const bool no_wait      = batch_mode >= 2;[m
+[32m+[m[32m        static const bool packed       = batch_mode == 3;[m
+[32m+[m[32m        static const bool input_only   = getenv("GGML_SCHED_BATCH_INPUT_ONLY") != nullptr; // TEMP debug[m
+[32m+[m[32m        auto batched = [&](struct ggml_tensor * input) {[m
+[32m+[m[32m            return input->buffer && ggml_backend_buffer_is_host(input->buffer) && !ggml_backend_sched_is_host_weight(input) &&[m
+[32m+[m[32m                   sched->hv_tensor_requires_copy[hash_id(input)] && ((no_wait && !input_only) || (input->flags & GGML_TENSOR_FLAG_INPUT));[m
+[32m+[m[32m        };[m
+[32m+[m[32m        bool user_done = false;[m
+[32m+[m[32m        if (batch_inputs && split_backend->iface.set_tensor_async != NULL) {[m
+[32m+[m[32m            int n_user = 0;[m
+[32m+[m[32m            for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                n_user += batched(split->inputs[input_id]);[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (no_wait && sched->input_copy_events[split_backend_id] == NULL) {[m
+[32m+[m[32m                ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);[m
+[32m+[m[32m                sched->input_copy_events[split_backend_id] = dev ? ggml_backend_event_new(dev) : NULL;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            typedef bool (*set_packed_t)(ggml_backend_t, int, ggml_tensor * const *, const void * const *, const size_t *);[m
+[32m+[m[32m            set_packed_t set_packed = nullptr;[m
+[32m+[m[32m            if (packed && n_user > 1) {[m
+[32m+[m[32m                ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);[m
+[32m+[m[32m                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;[m
+[32m+[m[32m                set_packed = reg ? (set_packed_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_tensors_packed") : nullptr;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (set_packed) {[m
+[32m+[m[32m                static thread_local std::vector<ggml_tensor *> dst;[m
+[32m+[m[32m                static thread_local std::vector<const void *>  src;[m
+[32m+[m[32m                static thread_local std::vector<size_t>        nb;[m
+[32m+[m[32m                dst.clear(); src.clear(); nb.clear();[m
+[32m+[m[32m                for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                    struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m                    if (batched(input)) {[m
+[32m+[m[32m                        dst.push_back(tensor_copy(input, split_backend_id, sched->cur_copy));[m
+[32m+[m[32m                        src.push_back(input->data);[m
+[32m+[m[32m                        nb.push_back(ggml_nbytes(input));[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                user_done = set_packed(split_backend, (int) dst.size(), dst.data(), src.data(), nb.data());[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (user_done) {[m
+[32m+[m[32m                // staged by the host already: nothing to wait for before the inputs are written again[m
+[32m+[m[32m            } else if (n_user > 1 && no_wait && sched->input_copy_events[split_backend_id] != NULL) {[m
+[32m+[m[32m                for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                    struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m                    if (batched(input)) {[m
+[32m+[m[32m                        ggml_backend_tensor_set_async(split_backend, tensor_copy(input, split_backend_id, sched->cur_copy), input->data, 0, ggml_nbytes(input));[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                ggml_backend_event_record(sched->input_copy_events[split_backend_id], split_backend);[m
+[32m+[m[32m                sched->input_copy_pending[split_backend_id] = true;[m
+[32m+[m[32m                user_done = true;[m
+[32m+[m[32m            } else if (n_user > 1) {[m
+[32m+[m[32m                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {[m
+[32m+[m[32m                    ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);[m
+[32m+[m[32m                } else {[m
+[32m+[m[32m                    ggml_backend_synchronize(split_backend);[m
+[32m+[m[32m                }[m
+[32m+[m[32m                for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+[32m+[m[32m                    struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m                    if (batched(input)) {[m
+[32m+[m[32m                        ggml_backend_tensor_set_async(split_backend, tensor_copy(input, split_backend_id, sched->cur_copy), input->data, 0, ggml_nbytes(input));[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                }[m
+[32m+[m[32m                // the host may overwrite the inputs once this returns[m
+[32m+[m[32m                ggml_backend_synchronize(split_backend);[m
+[32m+[m[32m                user_done = true;[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m
+         // copy the input tensors to the split backend[m
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split[m
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {[m
+             struct ggml_tensor * input = split->inputs[input_id];[m
+[32m+[m[32m            if (user_done && batched(input)) {[m
+[32m+[m[32m                continue;[m
+[32m+[m[32m            }[m
+             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {[m
+                 ggml_backend_sched_copy_input(sched, split, input);[m
+             }[m
+[35m@@ -2381,6 +2475,9 @@[m [mvoid ggml_backend_sched_free(ggml_backend_sched_t sched) {[m
+             ggml_backend_event_free(sched->events[b][c]);[m
+         }[m
+         ggml_backend_event_free(sched->prefetch_events[b]);[m
+[32m+[m[32m        if (sched->input_copy_events[b] != NULL) {[m
+[32m+[m[32m            ggml_backend_event_free(sched->input_copy_events[b]);[m
+[32m+[m[32m        }[m
+     }[m
+     ggml_gallocr_free(sched->galloc);[m
+     ggml_free(sched->ctx);[m
+[35m@@ -2487,6 +2584,16 @@[m [menum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch[m
+     return ggml_backend_sched_compute_splits(sched);[m
+ }[m
+ [m
+[32m+[m[32mvoid ggml_backend_sched_wait_input_copies(ggml_backend_sched_t sched) {[m
+[32m+[m[32m    GGML_ASSERT(sched);[m
+[32m+[m[32m    for (int i = 0; i < sched->n_backends; i++) {[m
+[32m+[m[32m        if (sched->input_copy_pending[i]) {[m
+[32m+[m[32m            ggml_backend_event_synchronize(sched->input_copy_events[i]);[m
+[32m+[m[32m            sched->input_copy_pending[i] = false;[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {[m
+     GGML_ASSERT(sched);[m
+     for (int i = 0; i < sched->n_backends; i++) {[m
+[33mdiff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh[m
+[33mindex b42e6f17f..726421d53 100644[m
+[33m--- a/ggml/src/ggml-cuda/common.cuh[m
+[33m+++ b/ggml/src/ggml-cuda/common.cuh[m
+[35m@@ -1442,6 +1442,12 @@[m [mstruct ggml_backend_cuda_context {[m
+     std::string name;[m
+     cudaEvent_t copy_event = nullptr;[m
+ [m
+[32m+[m[32m    // GGML_SCHED_BATCH_INPUTS=3: packed input uploads (ggml_backend_cuda_set_tensors_packed), two pinned/device slots[m
+[32m+[m[32m    char *      pack_host[2] = {};[m
+[32m+[m[32m    char *      pack_dev[2]  = {};[m
+[32m+[m[32m    cudaEvent_t pack_ev[2]   = {};[m
+[32m+[m[32m    int         pack_i       = 0;[m
+[32m+[m
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};[m
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};[m
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};[m
+[33mdiff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu[m
+[33mindex ce5bd7fbc..feadaf795 100644[m
+[33m--- a/ggml/src/ggml-cuda/ggml-cuda.cu[m
+[33m+++ b/ggml/src/ggml-cuda/ggml-cuda.cu[m
+[35m@@ -472,6 +472,20 @@[m [mstatic ggml_cuda_device_info ggml_cuda_init() {[m
+         }[m
+ [m
+ #endif  // defined(GGML_USE_HIP)[m
+[32m+[m
+[32m+[m[32m        // GGML_CUDA_SPIN=1: spin in synchronize calls on every device (as Strata does), no wake-up latency after the wait[m
+[32m+[m[32m        static const bool spin_all = getenv("GGML_CUDA_SPIN") != nullptr && atoi(getenv("GGML_CUDA_SPIN")) != 0;[m
+[32m+[m[32m        if (spin_all) {[m
+[32m+[m[32m            CUDA_CHECK(cudaSetDevice(physical_id));[m
+[32m+[m[32m#if defined(GGML_USE_HIP)[m
+[32m+[m[32m            if (hipSetDeviceFlags(hipDeviceScheduleSpin) != hipSuccess) {[m
+[32m+[m[32m                (void) hipGetLastError();[m
+[32m+[m[32m                GGML_LOG_WARN("%s: GGML_CUDA_SPIN: could not set spin scheduling on device %d\n", __func__, id);[m
+[32m+[m[32m            }[m
+[32m+[m[32m#else[m
+[32m+[m[32m            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));[m
+[32m+[m[32m#endif[m
+[32m+[m[32m        }[m
+     }[m
+ [m
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)[m
+[35m@@ -996,6 +1010,18 @@[m [mggml_backend_cuda_context::~ggml_backend_cuda_context() {[m
+     if (copy_event != nullptr) {[m
+         CUDA_CHECK(cudaEventDestroy(copy_event));[m
+     }[m
+[32m+[m[32m    for (int k = 0; k < 2; ++k) {[m
+[32m+[m[32m        if (pack_ev[k] != nullptr) {[m
+[32m+[m[32m            CUDA_CHECK(cudaEventSynchronize(pack_ev[k]));[m
+[32m+[m[32m            CUDA_CHECK(cudaEventDestroy(pack_ev[k]));[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (pack_host[k] != nullptr) {[m
+[32m+[m[32m            CUDA_CHECK(cudaFreeHost(pack_host[k]));[m
+[32m+[m[32m        }[m
+[32m+[m[32m        if (pack_dev[k] != nullptr) {[m
+[32m+[m[32m            CUDA_CHECK(cudaFree(pack_dev[k]));[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {[m
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {[m
+             if (streams[i][j] != nullptr) {[m
+[35m@@ -3243,6 +3269,69 @@[m [mstatic void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens[m
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));[m
+ }[m
+ [m
+[32m+[m[32m// GGML_SCHED_BATCH_INPUTS=3 (ported from tandem.cpp): packed upload of many small host inputs. The host packs them, with a[m
+[32m+[m[32m// descriptor table, into a pinned staging slot; one H2D copy moves the slot and one kernel scatters it to the tensors.[m
+[32m+[m[32m// Returns false (nothing queued) when it does not apply.[m
+[32m+[m[32mstruct ggml_cuda_pack_desc { char * dst; uint32_t off; uint32_t n; };[m
+[32m+[m[32mstatic constexpr size_t GGML_CUDA_PACK_CAP = 4u << 20;[m
+[32m+[m
+[32m+[m[32mstatic __global__ void k_unpack_inputs(const char * __restrict__ stage, const ggml_cuda_pack_desc * __restrict__ desc) {[m
+[32m+[m[32m    const ggml_cuda_pack_desc d = desc[blockIdx.x];[m
+[32m+[m[32m    const char * src = stage + d.off;[m
+[32m+[m[32m    uint32_t i = 0;[m
+[32m+[m[32m    if ((((uintptr_t) d.dst) & 15) == 0) {[m
+[32m+[m[32m        for (i = 16*threadIdx.x; i + 16 <= d.n; i += 16*blockDim.x) {[m
+[32m+[m[32m            *(int4 *) (d.dst + i) = *(const int4 *) (src + i);[m
+[32m+[m[32m        }[m
+[32m+[m[32m        i = d.n & ~15u;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    for (uint32_t j = i + threadIdx.x; j < d.n; j += blockDim.x) {[m
+[32m+[m[32m        d.dst[j] = src[j];[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mstatic bool ggml_backend_cuda_set_tensors_packed(ggml_backend_t backend, int n, ggml_tensor * const * dst, const void * const * src,[m
+[32m+[m[32m        const size_t * size) {[m
+[32m+[m[32m    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;[m
+[32m+[m[32m    const size_t hdr = ((size_t) n*sizeof(ggml_cuda_pack_desc) + 15) & ~(size_t) 15;[m
+[32m+[m[32m    size_t total = hdr;[m
+[32m+[m[32m    for (int i = 0; i < n; ++i) {[m
+[32m+[m[32m        ggml_backend_buffer_t buf = dst[i]->view_src ? dst[i]->view_src->buffer : dst[i]->buffer;[m
+[32m+[m[32m        if (buf == nullptr || buf->buft != ggml_backend_cuda_buffer_type(ctx->device) || size[i] > UINT32_MAX) {[m
+[32m+[m[32m            return false;[m
+[32m+[m[32m        }[m
+[32m+[m[32m        total += (size[i] + 15) & ~(size_t) 15;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (n <= 0 || total > GGML_CUDA_PACK_CAP) {[m
+[32m+[m[32m        return false;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    ggml_cuda_set_device(ctx->device);[m
+[32m+[m[32m    const int k = ctx->pack_i;[m
+[32m+[m[32m    if (ctx->pack_host[k] == nullptr) {[m
+[32m+[m[32m        CUDA_CHECK(cudaMallocHost((void **) &ctx->pack_host[k], GGML_CUDA_PACK_CAP));[m
+[32m+[m[32m        CUDA_CHECK(cudaMalloc((void **) &ctx->pack_dev[k], GGML_CUDA_PACK_CAP));[m
+[32m+[m[32m        CUDA_CHECK(cudaEventCreateWithFlags(&ctx->pack_ev[k], cudaEventDisableTiming));[m
+[32m+[m[32m    } else {[m
+[32m+[m[32m        // the slot's previous copy has to be done before the host writes it again (normally long ago)[m
+[32m+[m[32m        CUDA_CHECK(cudaEventSynchronize(ctx->pack_ev[k]));[m
+[32m+[m[32m    }[m
+[32m+[m[32m    char * h = ctx->pack_host[k];[m
+[32m+[m[32m    ggml_cuda_pack_desc * desc = (ggml_cuda_pack_desc *) h;[m
+[32m+[m[32m    size_t off = hdr;[m
+[32m+[m[32m    for (int i = 0; i < n; ++i) {[m
+[32m+[m[32m        desc[i] = { (char *) dst[i]->data, (uint32_t) off, (uint32_t) size[i] };[m
+[32m+[m[32m        memcpy(h + off, src[i], size[i]);[m
+[32m+[m[32m        off += (size[i] + 15) & ~(size_t) 15;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    cudaStream_t stream = ctx->stream();[m
+[32m+[m[32m    CUDA_CHECK(cudaMemcpyAsync(ctx->pack_dev[k], h, total, cudaMemcpyHostToDevice, stream));[m
+[32m+[m[32m    CUDA_CHECK(cudaEventRecord(ctx->pack_ev[k], stream));[m
+[32m+[m[32m    k_unpack_inputs<<<n, 128, 0, stream>>>(ctx->pack_dev[k], (const ggml_cuda_pack_desc *) ctx->pack_dev[k]);[m
+[32m+[m[32m    CUDA_CHECK(cudaGetLastError());[m
+[32m+[m[32m    ctx->pack_i ^= 1;[m
+[32m+[m[32m    return true;[m
+[32m+[m[32m}[m
+[32m+[m
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {[m
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;[m
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;[m
+[35m@@ -7778,6 +7867,9 @@[m [mstatic void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con[m
+     if (strcmp(name, "ggml_cuda_tqp_encode") == 0) {[m
+         return (void *)ggml_cuda_tqp_encode;[m
+     }[m
+[32m+[m[32m    if (strcmp(name, "ggml_backend_set_tensors_packed") == 0) {[m
+[32m+[m[32m        return (void *)ggml_backend_cuda_set_tensors_packed;[m
+[32m+[m[32m    }[m
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {[m
+         return (void *)ggml_backend_cuda_comm_init;[m
+     }[m
+[33mdiff --git a/include/llama.h b/include/llama.h[m
+[33mindex 14a45544c..decee4cda 100644[m
+[33m--- a/include/llama.h[m
+[33m+++ b/include/llama.h[m
+[35m@@ -1218,6 +1218,10 @@[m [mextern "C" {[m
+     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers[m
+     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);[m
+     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);[m
+[32m+[m[32m    // Copy rows of the h_nextn device buffer within the buffer on the device, ordered after the last decode and its readers.[m
+[32m+[m[32m    // The buffer has LLAMA_NEXTN_STASH_ROWS spare rows per sequence after row n_batch + n_seq_max, which decodes never write.[m
+[32m+[m[32m    #define LLAMA_NEXTN_STASH_ROWS 16[m
+[32m+[m[32m    LLAMA_API bool llama_copy_embeddings_nextn_rows(struct llama_context * ctx, int64_t src_row0, int64_t dst_row0, int64_t n_rows);[m
+ [m
+     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.[m
+     // Returns whether decode accepts batches with state rows.[m
+[33mdiff --git a/src/llama-context.cpp b/src/llama-context.cpp[m
+[33mindex a716cd8a4..44833a803 100644[m
+[33m--- a/src/llama-context.cpp[m
+[33m+++ b/src/llama-context.cpp[m
+[35m@@ -1632,7 +1632,7 @@[m [mbool llama_context::h_nextn_dev_alloc() {[m
+     };[m
+     ctx_h_nextn_dev.reset(ggml_init(params));[m
+ [m
+[31m-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);[m
+[32m+[m[32m    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max*(1 + LLAMA_NEXTN_STASH_ROWS));[m
+     ggml_set_name(h_nextn_dev, "h_nextn_dev");[m
+ [m
+     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));[m
+[35m@@ -1696,6 +1696,31 @@[m [mbool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *[m
+     return true;[m
+ }[m
+ [m
+[32m+[m[32mbool llama_context::copy_h_nextn_rows(int64_t src_row0, int64_t dst_row0, int64_t n_rows) {[m
+[32m+[m[32m    if (h_nextn_dev == nullptr || n_rows <= 0 || src_row0 < 0 || dst_row0 < 0 ||[m
+[32m+[m[32m        src_row0 + n_rows > h_nextn_dev->ne[1] || dst_row0 + n_rows > h_nextn_dev->ne[1] ||[m
+[32m+[m[32m        (src_row0 < dst_row0 + n_rows && dst_row0 < src_row0 + n_rows)) {[m
+[32m+[m[32m        return false;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    // a reader may still read the destination rows; the copy is queued behind the decode that wrote the source rows[m
+[32m+[m[32m    if (ev_h_nextn_read_recorded) {[m
+[32m+[m[32m        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());[m
+[32m+[m[32m    }[m
+[32m+[m[32m    alignas(16) static thread_local uint8_t meta[2*1024];[m
+[32m+[m[32m    ggml_init_params ip = { 2*ggml_tensor_overhead(), meta, true };[m
+[32m+[m[32m    ggml_context * ctx = ggml_init(ip);[m
+[32m+[m[32m    const size_t nb1 = h_nextn_dev->nb[1];[m
+[32m+[m[32m    ggml_tensor * src = ggml_view_2d(ctx, h_nextn_dev, h_nextn_dev->ne[0], n_rows, nb1, src_row0*nb1);[m
+[32m+[m[32m    ggml_tensor * dst = ggml_view_2d(ctx, h_nextn_dev, h_nextn_dev->ne[0], n_rows, nb1, dst_row0*nb1);[m
+[32m+[m[32m    ggml_backend_view_init(src);[m
+[32m+[m[32m    ggml_backend_view_init(dst);[m
+[32m+[m[32m    ggml_backend_tensor_copy_async(h_nextn_backend, h_nextn_backend, src, dst);[m
+[32m+[m[32m    ggml_free(ctx);[m
+[32m+[m[32m    ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);[m
+[32m+[m[32m    ev_h_nextn_written_recorded = true;[m
+[32m+[m[32m    return true;[m
+[32m+[m[32m}[m
+[32m+[m
+ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {[m
+     if (cparams.ctx_state_src != ctx_src) {[m
+         sched_need_reserve = true;[m
+[35m@@ -1925,6 +1950,7 @@[m [mllm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll[m
+         //const auto t_start_us = ggml_time_us();[m
+ [m
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated[m
+[32m+[m[32m        ggml_backend_sched_wait_input_copies(sched.get()); // GGML_SCHED_BATCH_INPUTS=2[m
+         res->set_inputs(&ubatch);[m
+ [m
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);[m
+[35m@@ -4404,6 +4430,7 @@[m [mvoid llama_context::opt_epoch_iter([m
+             ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());[m
+             ggml_opt_alloc(opt_ctx, train);[m
+ [m
+[32m+[m[32m            ggml_backend_sched_wait_input_copies(sched.get()); // GGML_SCHED_BATCH_INPUTS=2[m
+             res->set_inputs(&ubatch);[m
+             {[m
+                 struct ggml_tensor * labels = ggml_opt_labels(opt_ctx);[m
+[35m@@ -4802,6 +4829,10 @@[m [mbool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t[m
+     return ctx->set_h_nextn_rows(row0, n_rows, data);[m
+ }[m
+ [m
+[32m+[m[32mbool llama_copy_embeddings_nextn_rows(llama_context * ctx, int64_t src_row0, int64_t dst_row0, int64_t n_rows) {[m
+[32m+[m[32m    return ctx->copy_h_nextn_rows(src_row0, dst_row0, n_rows);[m
+[32m+[m[32m}[m
+[32m+[m
+ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {[m
+     return ctx->set_ctx_state_src(ctx_src);[m
+ }[m
+[33mdiff --git a/src/llama-context.h b/src/llama-context.h[m
+[33mindex b12db6308..679821dd6 100644[m
+[33m--- a/src/llama-context.h[m
+[33m+++ b/src/llama-context.h[m
+[35m@@ -138,6 +138,7 @@[m [mstruct llama_context {[m
+     bool set_embeddings_nextn_dev(bool value);[m
+     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);[m
+     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);[m
+[32m+[m[32m    bool copy_h_nextn_rows(int64_t src_row0, int64_t dst_row0, int64_t n_rows);[m
+ [m
+     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()[m
+     bool set_ctx_state_src(llama_context * ctx_src);[m

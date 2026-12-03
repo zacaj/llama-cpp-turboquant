@@ -1,0 +1,16 @@
+== h1-c11800
+ Gen tok/s : 68.62 Draft accept : 0.69401  code-nt
+ Gen tok/s : 47.08 Draft accept : 0.2702  prose-nt
+   vram used MiB: 20450 of 20464
+h1-c11800.log        warm  49.2 | code  54.7  51.5  58.8 | prose  54.2  44.1  44.4
+[34m1.49.251.690[0m [32mI [0mllama_moe_cache: ubatch <= 8: hits = 2050250, misses = 321914 (321914 on the CPU), hit rate = 86.43%, uploaded = 0.00 MiB
+== h1-c12200
+ code-nt
+ prose-nt
+   vram used MiB: 113 of 20464
+h1-c12200.log        warm   0.0 | code  | prose 
+== h1-c12600
+   failed to start
+[34m0.21.755.363[0m [31mE ggml_backend_cuda_buffer_type_alloc_buffer: allocating 872.76 MiB on device 0: cudaMalloc failed: out of memory[0m
+[34m0.21.776.078[0m [31mE llama_model_load: error loading model: unable to allocate ROCm0 buffer[0m
+[34m0.21.776.637[0m [31mE srv  server_run_i: exiting due to model loading error[0m

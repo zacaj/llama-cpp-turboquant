@@ -1,0 +1,286 @@
+# 00 — STATE: the authoritative reference
+
+**Read this before proposing, estimating or measuring anything in this directory.** Everything here is
+measured. If new work disagrees with this file, the new work is wrong until proven otherwise — that
+failure mode has already happened twice (see Traps 1 and 7).
+
+Hardware for every number: 7900 XT (gfx1100, RDNA3, 20 GiB) + Core Ultra 265K + 128 GiB DDR5,
+ROCm 10.2. Model `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS` (177B MoE, 512 experts, top-8),
+experts on the host with a VRAM expert cache in both engines.
+
+---
+
+## 1. The cost model (one model, authoritative)
+
+**Back-to-back kernels on this GPU leave ~3.6 µs of dead GPU time between them, inside a HIP graph
+or not. The cost is paid per kernel executed. Therefore the metric is KERNEL COUNT.**
+
+- Measured 3.5–3.7 µs per kernel across **four different models** (02), and 3.4–3.67 µs in QFN's real
+  graphs (11). Synthetic chain of empty kernels: **2.73 µs** per node (11); real graphs sit higher
+  because of copies and real dependencies.
+- **Additive, not a floor on duration.** A kernel of duration D in a chain costs D + ~2.7 µs.
+- **Independent of kernel size** (1 → 1024 workgroups: identical) and of launch method (HIP graph is
+  only ~0.2 µs better than stream launches). **There is nothing to tune in the graph build.**
+- Decomposes into **0.94 µs dispatch throughput + 1.79 µs dependency latency**: the same nodes made
+  independent retire every 0.94 µs, and also overlap execution 2–4×.
+- **Removing a kernel saves ~3.6 µs plus its own runtime, whether or not it was on the critical path.**
+
+**The model is validated end-to-end** (2026-12-02), by reading the merged-weight failure backwards as
+a 26,593-kernel perturbation of a 150-token window:
+
+| | |
+|---|---|
+| added kernels | 26,593 |
+| added dead time | 98 ms → **3.69 µs per added kernel** |
+| measured wall | 19.70 → 20.60 ms/token (**+0.90**) |
+| predicted from dead time alone | +0.65 ms/token |
+| residual | +0.25 ms/token = **1.40 µs runtime per added kernel** — and standalone unary kernels independently measure 1.4–2.2 µs |
+
+So Δwall = Δdead + Δruntime closes to within measurement noise. **Dispatch count converts to
+wall-clock at the predicted rate.** This is the only end-to-end confirmation we have, and it is why
+the fusion program is worth believing: `LLAMA_Q8_1_PRODUCER_ROWS` was too small to resolve (−91
+dispatches), but a 26,593-kernel change lands exactly where the model says.
+
+**Practical rate for planning: ~4.5–4.7 µs per small kernel fused away** (3.69 µs dead + most of a
+1.4–2.2 µs runtime that moves inside the host kernel). Earlier sections of
+[11](11-kernel-dispatch.md) used 3.6 µs only and so **understate** the fusion levers by ~25%.
+
+**Critical-path depth is not a cost model.** It was used as one twice in doc 11 and gave answers
+2.5× and 2× wrong. Depth is useful only for bounding what *concurrency* could buy.
+
+This is disproportionately a ROCm problem: the one hardware mechanism built to fix it (programmatic
+dependent launch) is unavailable here, and is enabled on CUDA Hopper+.
+
+## 2. Where the time goes
+
+**Headline, unprofiled, matched settings (2026-12-01), median tok/s, draft acceptance in parens:**
+
+| engine / mode | p50 (68K) | code | prose |
+|---|---|---|---|
+| llama, no drafting | 40.5 | 44.6 | 46.2 |
+| **Strata, no drafting** | **50.3** | **55.5** | **55.3** |
+| llama, MTP | 68.9 (0.85) | 75.6 (0.78) | 57.0 (0.47) |
+| llama, MTP + `LLAMA_Q8_1_PRODUCER_ROWS=8` | — | 81.0 (0.74) | 58.4 (0.48) |
+| **Strata, MTP** | **95.4** (0.87) | **97.0** (0.66) | **76.9** (0.53) |
+
+So the live gap is **~1.2× without drafting and ~1.2–1.3× with MTP**: ~7 ms/round at MTP
+(llama ~31.7 vs Strata ~24.7 ms per ~2.4-token round).
+
+**Kernel counts** — the number that matters:
+
+| | per token, no drafting | per MTP round |
+|---|---|---|
+| llama | ~3,230 | ~2,630 dispatches in the verify (+ ~3.6 draft/catch-up graphs) |
+| **Strata** | **~1,990** | not measured (runs as a child of its python server) |
+
+Static view of llama's verify graph: **6,775 graph nodes → 4,281 executed → 2,268 dispatches.**
+llama's existing fusion already collapses better than 3:1, which is why most easy fusion wins are
+gone.
+
+**Half the dispatches are kernels too small to justify one.** Per pass, 1,788 of 3,555 run shorter
+than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one line is why Strata's
+~25 fused stages/layer beats llama's ~55 kernels/layer.
+
+## 3. Decision ledger — every hypothesis tried
+
+**Landed and helped:**
+
+| change | gain | doc |
+|---|---|---|
+| MoE cache: device-side lookup, no host round trip per MoE layer | **~9 ms/token**; 23.3 → 40.5 tok/s no-draft | 01 |
+| per-width graph slots (one scheduler per verify width), `0b0dc26b9` | graph build 1.6 → 0.12 ms, +4–6% | 07 |
+| async scheduler inputs + resident PLE | +3.5% | 09 |
+| `LLAMA_Q8_1_PRODUCER_ROWS=8` (producer fusion for multi-row verify batches) | 248 → 163 quantizes/verify, −0.29 ms dead; code 75.6 → 81.0 | 11 |
+| GDN_REPLAY port | −480 MiB VRAM, speed-neutral | 08 |
+
+**Tried and did not work** — do not re-propose without new evidence:
+
+| change | outcome | doc |
+|---|---|---|
+| **Merged weights / multi-output GEMV** | **−4.4%.** Widening a matvec forfeits `has_fusion`; ~1 matvec saved buys ~3 elementwise kernels | 11 |
+| Device-side MTP draft chain (phase A, `LLAMA_MTP_CHAIN`) | **null, twice** (07 and 11). The draft is already at parity with Strata | 07, 11 |
+| gsched executor | premise superseded: decode graph was already 2 splits | 09 |
+| tandem.cpp ports 1–4 | no gain, not committed | 08 |
+| Upstream concurrent-stream planner (`GGML_CUDA_GRAPH_OPT=1`) | no change as-is; relaxing its gates finds 480 forks and rejects every one; segfaults when pushed | 11 |
+| Wider draft window (`n-max` 6/8) | monotonically worse; the MTP head degrades past ~2–3 tokens | 11 |
+| Programmatic dependent launch (PDL) | **unavailable on ROCm** — `hipGraphEdgeData` is accepted by exactly one API and must be nullptr | 11 |
+| `--backend-sampling` | within noise | 07 |
+| `LLAMA_MTP_PIPELINE` | host time 1250 → 250 µs/step, tok/s unchanged | 07 |
+| q8_1 path in `ggml_cuda_op_swiglu` | dead code — SWIGLU never reaches the fusion matcher | 11 |
+| `--moe-cache-cpu-share` 0.95 | worse (30.4 vs 36.3 tok/s) | 05 |
+| mmvq MUL_MAT_ID table 4 → 5 tokens | flat | 07 |
+
+Three landed, ten didn't. The ten were ten different hypotheses, not one relitigated.
+
+## 3a. Viability: is parity reachable at all?
+
+The governing question (2026-12-02). Both halves have to land for this to be usable in the real world,
+so either one failing sinks it.
+
+**Decode: plausible, mechanism proven.** ~85% of the original gap is already closed
+(no-draft 2.09× → 1.24×, MTP ~2.5× → 1.20×). The remaining ~5 ms/round is covered on paper by
+~3.1 ms of fusion (651 edges @ 4.7 µs) plus ≤0.83 ms of concurrency, and the cost model that produces
+those figures now predicts end-to-end wall-clock correctly (§1). What is *not* proven: that 651
+fusions are achievable in practice, and that concurrency works at all on this backend — **the cheapest
+decisive probe is hand-placing one 2-stream fork/join on a layer's `hc_mixed` consumers**, because it
+tests the 1.79 µs dependency-latency term that no amount of fusion can touch.
+
+**Prefill: VIABLE, measured 2026-12-02.** It was the last unprofiled area; one cold 9,356-token
+prefill settled it ([05](05-expert-uploads-and-prefill.md)). Of 19,462 ms: **31% compute, 41% H2D
+expert uploads with 0.1% overlap, 28% idle.** Causes, all confirmed:
+
+- **363 of 512 experts uploaded per layer per ubatch** — at 2048 tokens × top-8 every expert is
+  selected, so the cache thrashes completely. **At prefill the expert cache is the wrong structure by
+  construction.**
+- **12.6 GB/s effective** against 27–28.6 achievable, because of granularity: 87,199 copies, median
+  51 µs each with a median **49.4 µs gap between them**. Launch-bound, not bandwidth-bound.
+- **1,390 `hipStreamSynchronize`, ~5.8 per layer per ubatch — prefill never got
+  [01](01-moe-cache-host-roundtrips.md)'s device-side lookup.** The round trip removed from decode is
+  still here.
+
+**That first read was partly wrong — see the corrections in [05](05-expert-uploads-and-prefill.md).**
+In short: the bandwidth figure assumed the wrong copy size (~19 GB/s, not 12.6); the coalescing fix
+was aimed at code prefill never executes (it runs `llama_context::sched_copy_experts`, which already
+coalesces); and the 0.1%-overlap finding may be a rocprofv3 queue-interception artifact.
+
+**What is established for prefill:**
+
+| | |
+|---|---|
+| `-ub` 2048 → 8192 (cache VRAM traded for it) | **645.6 → 783.6 t/s, +21.4%** — real, free, no code |
+| …despite cutting net expert traffic ~3.3× | so **expert traffic is not the dominant term** |
+| profiler cost on this arm | **−25%** (645.6 unprofiled vs 483.3 profiled) |
+| prefill scales linearly in tokens | 481.7 t/s at 9.4K vs 483.3 at 23K profiled — so ~10K is a valid fast iteration size |
+
+**Settled by profiling both arms (22,962-token cold prefill):**
+
+| | ub 2048 / c12000 | ub 8192 / c6000 |
+|---|---|---|
+| profiled wall | 47,552 ms | 34,411 ms |
+| kernels busy | 16,031 | **16,893** |
+| H2D | 228,709 copies / 18,107 ms | 109,264 / **10,271 ms** |
+| idle (neither) | 13,283 | 7,104 |
+| **unprofiled wall** | **35,565** | **29,305** |
+| profiled compute + copy | 34,267 | 27,304 |
+
+**The zero-overlap finding is real, not a profiler artifact.** In both arms the unprofiled wall
+matches profiled `compute + copy` within 4–7%. If copies overlapped compute, the wall would track
+`max()`, not `sum()`. rocprofv3 adds idle, not serialization. *(This unprofiled-vs-profiled check is
+the cheap general tool: it validates any profiled quantity by testing whether sum or max predicts
+the wall — the prefill analogue of the 26,593-kernel perturbation in §1.)*
+
+The bytes model was directionally right (H2D time halved) but cannot deliver 2×, because **compute is
+the larger term**: 16.9 s of the 27.3 s accounted.
+
+| | t/s | |
+|---|---|---|
+| baseline | 645.6 | |
+| `-ub 8192` + smaller cache | **783.6** | **banked, no code** |
+| + copy/compute overlap (double-buffering, doc 05's original proposal) | **~1,359** | 22,962 / 16.9 s |
+| Strata | 1,690–1,950 | |
+
+**Verdict: both halves are viable.** Prefill's route is ~2.1× from here to ~1.25–1.4× of Strata, by
+one well-understood fix. The residual after that is prefill compute: `mul_mat_q` 5.6 s,
+`flash_attn_ext` 2.5 s, `concat_state_update_f32` 1.33 s (3,267 µs/call — unexplained, worth a look),
+`mm_ids_helper` 0.86 s.
+
+## 4. Open, ranked by measured value
+
+Against the ~7 ms/round MTP gap:
+
+| lever | value | shared with | notes |
+|---|---|---|---|
+| **Composite per-stage kernels** | ~651 kernels/pass, **~2.3 ms/round** | hc 13 models, GDN 12 models | the ceiling for *any* producer-consumer collapsing. See §5 |
+| Fuse the 134 unfused elementwise nodes | **0.47 ms/round** | shexp tail 4 models, GDN `a_softplus*ssm_a` 12 | cheap, upstreamable, uses machinery that already works |
+| Hand-placed 2-stream fork/join | **≤0.83 ms/round**, uncertain | every model on ROCm | never tried. The depth-based bound may understate it under the count model |
+| The >64 µs gaps | ~1.1 ms/token | — | 1,090/window, host-side (MoE resolve, sampling, spec bookkeeping). **Not localized** |
+| Prefill (3× slower than Strata) | 570 vs 1,690 t/s | any CPU-offloaded MoE | never profiled | 
+| Upstream issue: merged-tensor regression | −4.4% for others | QWEN35, QWEN4EXP | converter emits them as of `2280f0fd1`; costs us nothing |
+
+**Incremental levers total ~1.3 ms of the ~7 ms. Composites add ~2.3 ms.** The rest requires kernel
+count roughly halved (2,844 → ~1,400/pass), which is Strata's whole design, not an increment.
+
+## 5. The composite-kernel bound
+
+Over the verify graph's 1,301 critical-path edges (`tools/disppairs.py`):
+
+- **strict** (producer feeds only this consumer): **275 edges**
+- **relaxed** (consumer's only dep is the producer; the composite must also emit the producer's
+  result for its other readers): **651 edges**
+
+At 3.6 µs/kernel that is 0.99 and **2.34 ms/round**. Beating it needs the `MUL_MAT` population
+itself to shrink (253 of them sit on the critical path) — a weight-layout change, and the merged-weight
+experiment says the obvious version of that is negative.
+
+By structure:
+
+| composite | edges | ms | model files |
+|---|---|---|---|
+| hyper-connection + norm + low-rank pair | ~381 | ~1.37 | **13** |
+| GDN block | ~144 | ~0.52 | **12** |
+| MoE router chain | 48 | ~0.17 | every MoE arch |
+
+The hc composite is the largest and the most shared, and its pieces (`DSV4_HC_PRE`/`_POST`) are
+*already* custom ops — so it widens existing kernels rather than adding an op class. **Almost nothing
+here is QFN-specific; only PLE (2 files) is narrow.**
+
+## 6. Traps — every one of these has already cost a wrong conclusion
+
+1. **Use kernel count, not depth.** Depth-based estimates in doc 11 were 2.5× and 2× too large.
+2. **Greedy md5 is not a valid gate** for any change that alters kernel tiling or reduction order —
+   one ULP flips a near-tie token. The merged-weight run diverged on all six md5s while being correct.
+   Use acceptance rate + coherence, or a tolerance comparison.
+3. **Never use profiled wall-clock as a bound.** The profiler costs the MTP arm 20–35% (51.2 tok/s
+   profiled vs 75.6–81.0 unprofiled on the same arm). A "compute ceiling" derived from a profiled run
+   is inflated by that much.
+4. **End-to-end tok/s cannot resolve changes under ~2%.** Draft acceptance wanders 0.61–0.77 between
+   identical arms, which moves tok/s far more. Use dispatch count or the profiler's verify wall.
+5. **Baselines must have committed features ON.** One census was taken with
+   `LLAMA_Q8_1_PRODUCER_ROWS` at its default 1, i.e. with our own landed fix off, overstating
+   `quantize_q8_1` by 44%.
+6. **`LLAMA_SPEC_PHASES` timers average prefill iterations in**, which inflated doc 07's "target
+   submit 3.7 ms" (really <1 ms). Gate to decode-only before using them.
+7. **Read this file and 02 before building a cost model.** Doc 11 built one from scratch, contradicted
+   02's week-old measured constant, then "corrected" itself back to it and presented that as a finding.
+8. rocprofv3 timestamps are `CLOCK_MONOTONIC`, **not** `_RAW`. Using RAW puts the host side 0.63 s off.
+9. Kernel *quality* is not the story: llama's total kernel time is only ~20% above Strata's
+   (18.4 vs 15.2 ms/token). Do not go hunting for faster matvecs before the dispatch count is down.
+
+## 7. Tools
+
+In `tools/`, all model-agnostic:
+
+| tool | what |
+|---|---|
+| `decode_window.py PORT` | warms up, prints `WINDOW t0 t1` for a 150-token decode |
+| `prefill_window.py PORT [prompt.json]` | **one cold** large prefill (prepends a nonce to defeat both engines' prefix caches), prints its window |
+| `tandem-ports/bench/prof-prefill.sh TAG ARGSFILE` | rocprofv3 over one cold 68K prefill; traces to `~/tmp/prof-prefill/` |
+| `kernel_summary.py OUT T0 T1` | kernel census, top kernels, memcpy, HIP API counts |
+| `gpu_gaps.py` / `gaps2.py` | GPU idle-gap histograms (`gaps2` buckets by size, kernels + copies) |
+| `decomp.py OUT T0 T1` | busy vs idle vs memcopy decomposition, top kernels by total time |
+| `kernels_by_stream.py` | main model vs drafter (separate queues) |
+| `dispdepth.py` | dispatch-level critical path + k-stream list schedule. **Depth only — not a cost model** |
+| `disppairs.py` | what is on the critical path; strict/relaxed fusable adjacent pairs |
+| `profile_model.sh`, `tandem-ports/bench/prof-mtp.sh` | profile a run over a decode window |
+| `tandem-ports/bench/merge-pairs.py` | rewrite a GGUF with row-concatenated weight pairs |
+| `tandem-ports/bench/draftwidth.sh` | sweep `--spec-draft-n-max` / `-p-min` |
+| `tandem-ports/bench/bench.hip.cpp`, `bench2.hip.cpp` | the synthetic dispatch-cost benchmark |
+
+TEMP env-gated diagnostics in the `gsched` worktree: `LLAMA_GRAPH_STRUCT` (+`FUSE` records),
+`LLAMA_UNFUSED_LOG`, `LLAMA_SPEC_TRACE`, `LLAMA_SPEC_PHASES`, `LLAMA_TPROBE`.
+
+## 8. Doc index, with status
+
+| doc | status |
+|---|---|
+| [01 MoE cache host round trips](01-moe-cache-host-roundtrips.md) | **LANDED** — the big win, ~9 ms/token |
+| [02 Kernel count and op fusion](02-kernel-count-fusion.md) | **AUTHORITATIVE** for the cost model; cross-model counts |
+| [03 BF16 matvec](03-bf16-matvec.md) | open, never investigated. Its "concatenate weights at load" fix is **refuted** by 11 |
+| [04 Spec verify breaks HIP graphs](04-spec-verify-breaks-graphs.md) | **RESOLVED** — `hipGraphInstantiate` is 0/round now (10) |
+| [05 Expert uploads and prefill](05-expert-uploads-and-prefill.md) | decode part landed with 01; **prefill still open, never profiled** |
+| [06 Split-window pipelining](06-split-window.md) | design only, not built |
+| [07 Spec round structure](07-spec-round-structure.md) | **premise refuted by 11** — the MTP gap is dispatch, not host handoffs. Scheduler findings still valid |
+| [08 tandem.cpp comparison](08-tandem-comparison.md) | done; ports 1–4 no gain, GDN_REPLAY landed |
+| [09 gsched / host prologue](09-gsched.md) | **premise superseded**; async inputs + PLE landed |
+| [10 Device-resident MTP round](10-device-resident-round.md) | **shelved** — phase A null, premise refuted by 11 |
+| [11 Kernel dispatch](11-kernel-dispatch.md) | the dispatch investigation. Long and contains superseded passes; **this file supersedes its conclusions** |

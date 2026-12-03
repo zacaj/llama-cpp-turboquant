@@ -1,0 +1,3 @@
+# raw llama-server / strata stdout from bench runs: large, regenerable, not cited by the docs.
+# the curated *.out bench summaries are tracked (the docs reference them).
+*.log

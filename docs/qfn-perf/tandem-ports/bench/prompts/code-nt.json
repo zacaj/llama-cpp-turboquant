@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "Write a complete Python module implementing an LRU cache with TTL expiry, thread safety, and a decorator interface. Include type hints, docstrings and pytest tests."}], "max_tokens": 600, "chat_template_kwargs": {"enable_thinking": false}, "reasoning_effort": "none"}
