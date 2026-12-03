@@ -1,0 +1,25 @@
+== cmp-llama-none
+  p50:  Gen tok/s : 40.54 
+  code-nt:  Gen tok/s : 44.55 
+  prose-nt:  Gen tok/s : 46.2 
+  vram used MiB: 19371
+== cmp-llama-mtp
+  p50:  Gen tok/s : 68.91 Draft accept : 0.84507 
+  code-nt:  Gen tok/s : 75.58 Draft accept : 0.77838 
+  prose-nt:  Gen tok/s : 57.03 Draft accept : 0.46566 
+  vram used MiB: 19653
+== cmp-strata-none
+  p50:  Gen tok/s : 50.3 
+  code-nt:  Gen tok/s : 55.5 
+  prose-nt:  Gen tok/s : 55.3 
+  vram used MiB: 20050
+== cmp-strata-mtp
+  p50:  Gen tok/s : 95.4 Draft accept : 0.86697 
+  code-nt:  Gen tok/s : 97.0 Draft accept : 0.66314 
+  prose-nt:  Gen tok/s : 76.9 Draft accept : 0.53216 
+  vram used MiB: 20113
+== cmp-strata-dfl2
+  p50:  Gen tok/s : 88.9 Draft accept : 0.85593 
+  code-nt:  Gen tok/s : 96.5 Draft accept : 0.74168 
+  prose-nt:  Gen tok/s : 73.9 Draft accept : 0.73315 
+  vram used MiB: 20051

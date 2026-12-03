@@ -1,0 +1,28 @@
+== r1-p0-off
+ Gen tok/s : 79.34 Gen tok/s (wtd) : 77.24 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.65507  code-nt
+ Gen tok/s : 48.42 Gen tok/s (wtd) : 47.33 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.26068  prose-nt
+Q8-r1-p0-off.log     warm  42.5 | code  49.6  45.5  45.4 | prose  44.6  42.1  41.4
+== r1-p0-on
+ Gen tok/s : 79.8 Gen tok/s (wtd) : 80.42 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.70833  code-nt
+ Gen tok/s : 48.32 Gen tok/s (wtd) : 48.87 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.26776  prose-nt
+Q8-r1-p0-on.log      warm  44.0 | code  49.9  45.9  45.1 | prose  44.1  41.2  42.2
+== r1-off
+ Gen tok/s : 84.41 Gen tok/s (wtd) : 79.97 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.74182  code-nt
+ Gen tok/s : 58.58 Gen tok/s (wtd) : 58.57 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.46411  prose-nt
+== r1-on
+ Gen tok/s : 78.45 Gen tok/s (wtd) : 80.14 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.7383  code-nt
+ Gen tok/s : 58.26 Gen tok/s (wtd) : 58.7 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.44513  prose-nt
+== r2-p0-off
+ Gen tok/s : 78.81 Gen tok/s (wtd) : 74.09 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.64232  code-nt
+ Gen tok/s : 44.14 Gen tok/s (wtd) : 44.99 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.26046  prose-nt
+Q8-r2-p0-off.log     warm  42.3 | code  53.9  45.0  45.2 | prose  47.9  41.9  46.1
+== r2-p0-on
+ Gen tok/s : 77.34 Gen tok/s (wtd) : 77.28 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.61739  code-nt
+ Gen tok/s : 47.51 Gen tok/s (wtd) : 47.33 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.25315  prose-nt
+Q8-r2-p0-on.log      warm  41.7 | code  48.5  44.7  44.9 | prose  44.5  41.9  42.2
+== r2-off
+ Gen tok/s : 77.91 Gen tok/s (wtd) : 78.82 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.70539  code-nt
+ Gen tok/s : 56.07 Gen tok/s (wtd) : 57.39 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.46906  prose-nt
+== r2-on
+ Gen tok/s : 81.78 Gen tok/s (wtd) : 82.34 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.77265  code-nt
+ Gen tok/s : 57.31 Gen tok/s (wtd) : 56.59 (1800 tokens over 3 samples, 600.0 per sample) Draft accept : 0.48328  prose-nt

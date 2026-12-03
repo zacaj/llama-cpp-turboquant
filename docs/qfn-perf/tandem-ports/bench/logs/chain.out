@@ -1,0 +1,28 @@
+== r1-p0-off
+ Gen tok/s : 72.57 Draft accept : 0.64671  code-nt
+ Gen tok/s : 43.99 Draft accept : 0.28317  prose-nt
+CH-r1-p0-off.log     warm  45.5 | code  52.0  49.5  49.4 | prose  48.3  45.4  45.9
+== r1-p0-on
+ Gen tok/s : 70.93 Draft accept : 0.62245  code-nt
+ Gen tok/s : 42.59 Draft accept : 0.26776  prose-nt
+CH-r1-p0-on.log      warm  44.6 | code  53.4  49.0  49.3 | prose  48.5  46.5  46.2
+== r1-off
+ Gen tok/s : 83.94 Draft accept : 0.76232  code-nt
+ Gen tok/s : 57.98 Draft accept : 0.47332  prose-nt
+== r1-on
+ Gen tok/s : 81.93 Draft accept : 0.75752  code-nt
+ Gen tok/s : 56.26 Draft accept : 0.46634  prose-nt
+== r2-p0-off
+ Gen tok/s : 70.48 Draft accept : 0.61829  code-nt
+ Gen tok/s : 44.75 Draft accept : 0.28636  prose-nt
+CH-r2-p0-off.log     warm  42.3 | code  49.0  57.6  47.7 | prose  47.7  44.3  45.2
+== r2-p0-on
+ Gen tok/s : 77.8 Draft accept : 0.67597  code-nt
+ Gen tok/s : 46.13 Draft accept : 0.2691  prose-nt
+CH-r2-p0-on.log      warm  44.6 | code  52.4  48.8  47.3 | prose  45.6  43.6  44.8
+== r2-off
+ Gen tok/s : 82.11 Draft accept : 0.75306  code-nt
+ Gen tok/s : 53.55 Draft accept : 0.45777  prose-nt
+== r2-on
+ Gen tok/s : 75.78 Draft accept : 0.71795  code-nt
+ Gen tok/s : 56.39 Draft accept : 0.45997  prose-nt

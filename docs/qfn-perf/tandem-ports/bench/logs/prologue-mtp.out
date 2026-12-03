@@ -1,0 +1,8 @@
+== r1-base
+PM-r1-base.log       warm  44.0 | code  60.9  48.2  46.9 | prose  46.3  43.8  43.4
+== r1-new
+PM-r1-new.log        warm  42.5 | code  48.2  45.3  46.0 | prose  45.5  42.7  42.6
+== r2-base
+PM-r2-base.log       warm  47.3 | code  50.1  46.6  62.7 | prose  46.6  43.6  43.5
+== r2-new
+PM-r2-new.log        warm  42.6 | code  50.6  46.9  45.4 | prose  45.2  42.6  43.0

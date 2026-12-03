@@ -1,0 +1,20 @@
+== pl-none-ram
+  p50:  Gen tok/s : 53.0 
+  code-nt:  Gen tok/s : 57.1 
+  prose-nt:  Gen tok/s : 52.8 
+  vram used MiB: 20098
+== pl-none-direct
+  p50:  Gen tok/s : 51.2 
+  code-nt:  Gen tok/s : 57.1 
+  prose-nt:  Gen tok/s : 56.4 
+  vram used MiB: 20100
+== pl-mtp-ram
+  p50:  Gen tok/s : 97.5 Draft accept : 0.87923 
+  code-nt:  Gen tok/s : 98.7 Draft accept : 0.6562 
+  prose-nt:  Gen tok/s : 77.9 Draft accept : 0.51142 
+  vram used MiB: 20131
+== pl-mtp-direct
+  p50:  Gen tok/s : 95.1 Draft accept : 0.77059 
+  code-nt:  Gen tok/s : 98.1 Draft accept : 0.70201 
+  prose-nt:  Gen tok/s : 78.1 Draft accept : 0.54797 
+  vram used MiB: 20130

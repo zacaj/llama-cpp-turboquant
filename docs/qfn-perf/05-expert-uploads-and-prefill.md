@@ -1,0 +1,145 @@
+# 05 — Expert uploads and prefill
+
+> **Status (hindsight, 2026-12-02): decode part LANDED with [01](01-moe-cache-host-roundtrips.md).
+> Prefill is still open and has never been profiled.**
+> Prefill at 570–590 t/s against Strata's 1,690–1,950 is the largest *unexamined* gap left in this
+> directory — everything else has at least been measured. The causes listed below are still guesses.
+> The double-buffering fix would help any CPU-offloaded MoE model in llama, not just QFN.
+
+## Decode: uploads that don't overlap compute
+
+**Cost:** ~1.7 ms/token (llama 1.9 vs Strata 0.25 ms/token of copy time not overlapped with kernels).
+
+Missing experts are uploaded in the middle of the layer that needs them, right after the host round trip
+([01](01-moe-cache-host-roundtrips.md)), so the GPU waits for them. Measured host→device rate: ~27–28.6 GB/s.
+
+Strata spent only 62 ms on H2D copies in the whole 150-token window (909 copies; bytes not measured). Its expert cache adapts between steps
+(`--adapt-every 1 --adapt-swaps 160 --adapt-decay 0.97`), so uploads happen off the critical path.
+
+`--moe-cache-cpu-share` (computing part of the misses on the CPU instead of uploading them) did not help: share 0 gave
+36.3 t/s at 89% hits, share 0.95 gave 30.4 t/s at 81% (MTP, 9280 MiB cache, moe-cache-tune).
+
+The fix comes with 01: upload between steps, and read rare misses directly from pinned host memory.
+
+## Prefill: PROFILED 2026-12-02 — structural, and the cause is confirmed
+
+`prof-prefill.sh nospec args-nospec`, one **cold** 9,356-token prefill (nonce-prefixed so no prefix
+cache applies), `args-nospec` (no drafting, `-ub 2048`, `--moe-cache-mib 12000`), rocprofv3.
+**481.65 t/s profiled** (README's 570–590 is unprofiled at 68K; expect ~20% profiler cost).
+
+| of 19,462 ms wall | ms | share |
+|---|---|---|
+| GPU kernels busy | 6,063 | **31%** |
+| **H2D expert uploads** | **7,996** | **41%** |
+| neither (idle) | 5,434 | 28% |
+
+**The uploads do not overlap compute at all: 9 ms of 7,996 ms, 0.1%.** This doc's hypothesis is
+confirmed exactly, and quantified:
+
+- **87,199 H2D copies** over ~5 ubatches × 48 layers = **363 copies per layer per ubatch** (of 512
+  experts). At 2048 tokens × top-8 every expert is selected, so the ~12 GiB cache thrashes
+  completely — **at prefill the expert cache is the wrong structure by construction**, not merely
+  mis-tuned.
+- **Effective bandwidth 12.6 GB/s** (93.7 GiB assuming ~1.1 MiB each) against the **27–28.6 GB/s**
+  this doc measured as achievable — a 2.2× shortfall caused by copy granularity: median copy 51 µs
+  with a **median 49.4 µs gap between consecutive copies**. The upload loop is launch-bound, not
+  bandwidth-bound.
+- **1,390 `hipStreamSynchronize` totalling 17,901 ms of host-blocked time** = ~5.8 per layer per
+  ubatch. **Prefill never got [01](01-moe-cache-host-roundtrips.md)'s device-side lookup** — the
+  per-MoE-layer host round trip that was removed from decode is still here.
+
+### Corrections to the above (same day, after following it up)
+
+Three of the claims in that section are wrong or unproven. Keeping them next to the claim rather than
+appending at the end, which is the mistake doc 11 made.
+
+1. **"12.6 GB/s" is wrong.** It assumed ~1.1 MiB per copy. The real size is ~1.665 MiB per expert per
+   layer across the three expert tensors (40,925 MiB of host experts / 48 layers / 512 experts), so
+   the implied rate is **~19 GB/s** against ~27 achievable. A shortfall, but not 2.2×.
+2. **The code path named is wrong, and coalescing already exists.** A probe
+   (`LLAMA_MOE_FILL_PROBE=1`) in `llama-moe-cache.cpp`'s fill loop proved that loop **never runs
+   during prefill** — it fired only for a 17-token tail chunk at startup. Prefill goes through
+   `llama_context::sched_copy_experts` (`src/llama-context.cpp:3360`), which already groups
+   consecutive experts for both the cache reads (D2D) and the host uploads (H2D). So "add
+   coalescing" / "contiguous slot allocation" was aimed at dead code.
+3. **"0.1% overlap" may be a profiler artifact.** rocprofv3 logs
+   `[queue-intercept] replacing hsa_amd_queue_create queue with a system-memory InterceptQueue`,
+   which can serialize copies against kernels. Unresolved; see the ubatch result below.
+
+**The ubatch sweep, which is what actually tests the bytes model** (unprofiled, 22,962-token cold
+prefill, cache VRAM traded for the bigger ubatch since the cache is near-useless at prefill):
+
+| arm | prefill t/s | vs base |
+|---|---|---|
+| `-ub 2048`, cache 12000 | 645.6 | — |
+| `-ub 4096`, cache 9000 | 765.0 | +18.5% |
+| `-ub 8192`, cache 6000 | 783.6 | +21.4% |
+
+2048 → 8192 cuts the ubatch count 4×; the smaller cache raises the uploaded fraction from ~29% to
+~85% resident-miss, so net expert traffic still falls ~3.3×. **It bought 21%.** So expert traffic is
+**not** the dominant term in prefill, and the "28 GiB per ubatch dominates" model is wrong.
+
+Note also the profiler cost here: 645.6 t/s unprofiled vs 483.3 profiled on the same arm, **−25%**.
+
+### Resolution: it is the overlap, and the ceiling is compute
+
+Both arms profiled, 22,962-token cold prefill. **Zero overlap is confirmed independently of the
+profiler**: unprofiled wall matches profiled `compute + copy` within 4–7% in both arms
+(35.6 vs 34.3 s; 29.3 vs 27.3 s). Were the copies overlapped, the wall would track `max()` not
+`sum()`. So correction 3 above is withdrawn — rocprofv3 adds idle, not serialization.
+
+| | ub 2048 / c12000 | ub 8192 / c6000 |
+|---|---|---|
+| kernels busy | 16,031 ms | **16,893** |
+| H2D | 228,709 copies / 18,107 ms | 109,264 / **10,271** |
+| idle | 13,283 | 7,104 |
+| unprofiled wall | 35,565 | 29,305 |
+
+The bytes model was directionally right — H2D time halved — but cannot give 2×, because **compute is
+the larger term** (16.9 of 27.3 s accounted). Hence +21% rather than +100%.
+
+**So the one fix that matters is the double-buffering this doc proposed originally**: overlap a
+layer's upload with the previous layer's matmul. With copies fully hidden, prefill → ~16.9 s =
+**~1,359 t/s**, i.e. ~2.1× from the banked `-ub 8192` baseline and ~1.25–1.4× of Strata. The machinery
+exists: `devices[id].upload` is already a second backend on its own stream
+(`llama-moe-cache.cpp:622`, *"its own stream, so they overlap the graphs"*), used today only for
+between-graph swaps. The prefill uploads are issued from
+`llama_context::sched_copy_experts` (`src/llama-context.cpp:3424`) on the compute backend instead.
+
+Residual after that is prefill compute: `mul_mat_q` 5.6 s, `flash_attn_ext` 2.5 s,
+`concat_state_update_f32` 1.33 s (3,267 µs/call, unexplained), `mm_ids_helper` 0.86 s.
+
+### What to fix, in value order (WRITTEN BEFORE THE CORRECTIONS ABOVE — items 1 and 3 are void)
+
+1. **Coalesce the uploads.** One copy per layer instead of 363 attacks all three problems at once:
+   bandwidth (→ ~27 GB/s), the ~49 µs inter-copy gaps, and the sync count. 7,996 → ~3,700 ms, plus
+   most of the 5,434 ms of idle (≈79,000 of the gaps are one per copy).
+2. **Overlap with compute** — double-buffer a layer's upload against the previous layer's matmul, as
+   this doc originally proposed. With (1) done, ~3,700 ms hides behind 6,063 ms of compute.
+3. **Extend 01's device-side lookup to the prefill path**, which removes the round trips rather than
+   just the stalls.
+
+Estimate: 19.5 s → ~6.5–8 s, i.e. **~480 → ~1,200–1,440 t/s** against Strata's 1,690–1,950. That is
+~1.2–1.35×, the same ballpark decode is now in, so **prefill parity is viable.** Strata closes the
+remainder with `--prefill auto` (cache-slot borrowing) and `--kv-resident` KV streaming, i.e. by also
+moving fewer bytes — not yet analysed here.
+
+Generic: every one of the three fixes helps any CPU-offloaded MoE model in llama, not just QFN.
+
+## Prefill: ~3× slower than Strata (original diagnosis, 2026-11-25)
+
+| | pe on p50 (68K) |
+|---|---|
+| llama | 570–590 t/s |
+| Strata | 1,690–1,950 t/s |
+
+Not profiled. Most likely causes:
+
+- **Large batches bypass the cache:** for a 2048-token ubatch, nearly every expert is selected, so llama uploads each
+  layer's experts per ubatch, without overlapping that with the previous layer's compute.
+- **Strata's prefill path** borrows cache slots and streams expert weights so that uploading and compute overlap
+  (`--prefill auto`, KV streaming with `--kv-resident`).
+
+A larger `-ub` amortizes uploads better but costs VRAM (4096 OOM'd next to the cache and the drafter). Double
+buffering the layer's expert upload against the previous layer's matmul is the generic fix, and it would help any
+CPU-offloaded MoE model in llama, not just QFN.
