@@ -81,6 +81,28 @@ prefill, cache VRAM traded for the bigger ubatch since the cache is near-useless
 
 Note also the profiler cost here: 645.6 t/s unprofiled vs 483.3 profiled on the same arm, **−25%**.
 
+### `-ub 4096` is worth +20.4% for free, but it costs VRAM headroom (decision pending)
+
+The earlier sweep traded MoE-cache VRAM for the bigger ubatch, which would cost decode hit rate.
+Re-run in the **production MTP config** (`args-mtp68k`, drafter loaded, `LLAMA_Q8_1_PRODUCER_ROWS=8`)
+with **the cache left at 11000**, 22,962-token cold prefill:
+
+| `-ub` | prefill t/s | VRAM used |
+|---|---|---|
+| 2048 (today) | 580.2 | 19,164 MiB |
+| **4096** | **698.7 (+20.4%)** | 19,982 MiB |
+| 8192 | out of memory | — |
+
+**The cache shrink contributed nothing** — the whole gain is the ubatch, and it needs no cache
+change, so there is no decode cost. But it spends **818 MiB** of a 20,480 MiB card, leaving ~500 MiB.
+The README keeps the cache at 11000 deliberately for display headroom, and this GPU also drives the
+desktop and the squint mirrors. Tested for prefill throughput; **not** tested for surviving a long
+session beside the desktop. Promoting it to `models.yaml` is a headroom judgement, not a perf one.
+
+Cheaper variant if headroom is wanted back: `-ub 4096` with `--moe-cache-mib` ~10200 returns VRAM to
+today's level for a ~7% smaller cache; the decode cost of that is unmeasured, though
+`args-p0-c10600`..`c12600` exist for exactly this sweep (doc 08).
+
 ### Resolution: it is the overlap, and the ceiling is compute
 
 Both arms profiled, 22,962-token cold prefill. **Zero overlap is confirmed independently of the

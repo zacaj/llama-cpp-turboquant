@@ -147,7 +147,8 @@ coalesces); and the 0.1%-overlap finding may be a rocprofv3 queue-interception a
 
 | | |
 |---|---|
-| `-ub` 2048 → 8192 (cache VRAM traded for it) | **645.6 → 783.6 t/s, +21.4%** — real, free, no code |
+| `-ub` 2048 → 4096, **cache unchanged**, production MTP config | **580.2 → 698.7 t/s, +20.4%** — no decode cost, but +818 MiB VRAM (~500 MiB left on the card); promotion to models.yaml is a headroom call, pending |
+| `-ub` 8192 | OOM in the MTP config; the earlier 8192 result needed the cache shrunk, which bought nothing |
 | …despite cutting net expert traffic ~3.3× | so **expert traffic is not the dominant term** |
 | profiler cost on this arm | **−25%** (645.6 unprofiled vs 483.3 profiled) |
 | prefill scales linearly in tokens | 481.7 t/s at 9.4K vs 483.3 at 23K profiled — so ~10K is a valid fast iteration size |
