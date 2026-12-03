@@ -145,6 +145,50 @@ and refill cache slots. Strata's 32k chunk is a *consequence* of its much leaner
 buffers, not the cause of its prefill speed - copying the number would be cargo-culting a benefit
 that saturates 4x earlier here.
 
+### The real prefill lever so far: context checkpoints break the batch, and every break re-uploads all experts
+
+`--ctx-checkpoints` makes the server **truncate the prompt batch at user-message starts** so a
+checkpoint can be taken there (`tools/server/server-context.cpp:4505`):
+
+```c
+// break at the last user message, or at user messages at least min step past the last checkpoint
+if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+    if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + min_step) {
+        break;
+    }
+}
+```
+
+**Every chunk re-uploads the whole expert set (~28 GiB) regardless of its size**, so a 17- or
+47-token chunk costs as much PCIe traffic as a full one. That is what makes the breaks expensive.
+
+Measured, 22,962-token cold prefill, `args-nospec`, **expert cache left at 11000** (so no decode cost):
+
+| `-ub` | `--ctx-checkpoints` | prefill t/s | VRAM | chunk deltas |
+|---|---|---|---|---|
+| 2048 | 32 (today) | 654.6 | 18,354 MiB | 1894, 2048, 1981, **47**, 2048, ... (16 chunks) |
+| 2048 | **0** | **731.8 (+11.8%)** | **18,325 MiB** | clean 2048s |
+| 4096 | 0 | **935.1 (+42.9%)** | 19,163 MiB | clean 4096s |
+| 4096 | 4 | 790.8 | 19,309 MiB | still fragmented |
+| 6144 | 0 | **1005.7 (+53.6%)** | 20,083 MiB | clean 6144s |
+
+- **`ckpt 0` at `-ub 2048` is +11.8% for zero VRAM change.** Checkpoints are allocated lazily, not
+  reserved, so they cost ~nothing upfront (an earlier note here claimed 3.6 GiB reserved: wrong).
+- **A middle count does not work**: `ckpt 4` is barely better than 32, because checkpoints are placed
+  at user-message boundaries regardless of the cap.
+- Combined with a bigger ubatch the gain reaches **+53.6%**, still without touching the expert cache,
+  but `-ub 6144` leaves only ~400 MiB of headroom.
+
+**Functional cost:** checkpoints let a prompt that *diverges from* or *rewinds within* the cache be
+restored mid-prompt; without one the server falls back to full re-processing
+(`server-context.cpp:4275`). A hybrid model's GDN recurrent state cannot be rolled back by
+truncating KV, which is why the snapshots exist. Appending to a cached prompt does not need them.
+
+**Surgical fix, not yet built:** only break at a user start once the batch has accumulated at least
+some fraction of `n_ubatch`, deferring the checkpoint to the next opportunity instead of taking a
+17-token chunk. A checkpoint placed slightly later still serves reuse (it covers less of the prompt,
+it does not break); this would keep checkpoints and most of the gain.
+
 ### Resolution: it is the overlap, and the ceiling is compute
 
 Both arms profiled, 22,962-token cold prefill. **Zero overlap is confirmed independently of the
