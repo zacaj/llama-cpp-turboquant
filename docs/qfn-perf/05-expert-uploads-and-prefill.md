@@ -103,6 +103,48 @@ Cheaper variant if headroom is wanted back: `-ub 4096` with `--moe-cache-mib` ~1
 today's level for a ~7% smaller cache; the decode cost of that is unmeasured, though
 `args-p0-c10600`..`c12600` exist for exactly this sweep (doc 08).
 
+### The ubatch saturates at 8192, so Strata's 32k chunk is NOT the lever (and borrowing is not worth building)
+
+Strata runs `--prefill auto` = a **32768**-token chunk on this card
+(`engine/include/strata/core/gfx11_extra.hpp:149`: unset -> 32768 for discrete RDNA3 on Linux; the
+engine's generic default is 8192, `platform/host_limits.hpp:22`). It affords that by **borrowing the
+expert cache**, `engine/src/program/generate.cpp:1000`:
+
+> *"the prompt path borrows the top expert-cache slots for its buffers and refills them after the
+> prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session instead"*
+> ... *"THE PROMPT PATH'S BUFFERS ARE BORROWED FROM THE CACHE, NOT WITHHELD BESIDE IT. With borrowing
+> the cache is sized first and at full size, and the prompt path is laid out in the tail of it
+> (`Prefill::relayout`), so it withholds no VRAM of its own."*
+
+(Borrowing needs an expert profile: `pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty()`,
+since the refill has to know what to put back.)
+
+The loan was faked statically here - raise `-ub`, drop `--moe-cache-mib` - to find out what prefill
+speed a big chunk can actually reach. `args-nospec`, 22,962-token cold prefill:
+
+| `-ub` | cache | prefill t/s | VRAM |
+|---|---|---|---|
+| 2048 | 12000 | 645.6 | — |
+| 4096 | 11000 | 724.8 | 18,746 MiB |
+| 4096 | 2000 | 760.4 | 9,789 MiB |
+| **8192** | 2000 | **805.4** (peak) | 11,543 MiB |
+| 16384 | 1000 | 755.7 | 14,306 MiB |
+| 32768 | 1000 | out of memory | — |
+
+1. **Prefill saturates at 8192 and then declines.** Peak ~805 t/s against Strata's 1,690-1,950, so
+   **the ubatch is not the lever** - still 2.1-2.4x away at the optimum.
+2. **The expert cache is irrelevant to prefill**, measured cleanly at fixed ubatch for the first time:
+   4096 at cache 11000 = 724.8 vs at cache 2000 = 760.4. Dropping 9 GiB did not hurt.
+3. **Prompt buffers cost ~0.449 MiB/token** (solving the 4096/2000 and 16384/1000 arms:
+   `9789 = X + 2000 + 4096b`, `14306 = X + 1000 + 16384b` -> b = 0.449, X = 5,950). 32768 therefore
+   needs ~21.7 GiB: **impossible on a 20 GiB card however the VRAM is shuffled.**
+
+**Conclusion: do not implement prefill borrowing.** `-ub 4096` already gives +20.4% with no cache
+sacrifice; borrowing would only buy the 4096 -> 8192 step (~+11%) for a feature that has to reserve
+and refill cache slots. Strata's 32k chunk is a *consequence* of its much leaner per-token prompt
+buffers, not the cause of its prefill speed - copying the number would be cargo-culting a benefit
+that saturates 4x earlier here.
+
 ### Resolution: it is the overlap, and the ceiling is compute
 
 Both arms profiled, 22,962-token cold prefill. **Zero overlap is confirmed independently of the
@@ -130,6 +172,33 @@ between-graph swaps. The prefill uploads are issued from
 
 Residual after that is prefill compute: `mul_mat_q` 5.6 s, `flash_attn_ext` 2.5 s,
 `concat_state_update_f32` 1.33 s (3,267 µs/call, unexplained), `mm_ids_helper` 0.86 s.
+
+### Design note: why the prefetch is tractable, and what it costs
+
+Overlapping means uploading layer N+1's experts while layer N computes. In general that is impossible
+- layer N+1's expert selection depends on layer N's output. **At prefill it is free**, because the
+prediction is trivially "all of them": 8192 tokens x top-8 = 65,536 draws over 512 experts, so the
+chance an expert goes unselected is ~e^-128. Every expert is used, with certainty, so there are no
+ids to wait for and `st.used[]` can be skipped entirely above some token threshold.
+
+Sketch, in `llama_context::sched_copy_experts` (`src/llama-context.cpp:3405`):
+
+- above a token threshold (~1024, where "all experts used" becomes certain), ignore `st.used` and the
+  cache, and issue **one** H2D copy of the layer's whole expert block per expert tensor;
+- issue it on a second stream one layer ahead, and have the consuming `MUL_MAT_ID` wait on an event
+  rather than on the compute stream;
+- that needs **two** expert-block buffers to alternate (the block is 512 x ~1.665 MiB = **~851 MiB**,
+  independent of ubatch), so about +851 MiB. At `-ub 8192` / cache 2000 the run sits at 11,543 MiB of
+  20,480, so there is room - and the cache can pay for it, being irrelevant here (see above).
+
+The second-stream machinery already exists: `devices[id].upload` is a separate backend on its own
+stream (`llama-moe-cache.cpp:622`, *"its own stream, so they overlap the graphs"*), used today only
+for between-graph swaps. The prefill uploads are issued on the compute backend instead
+(`llama-context.cpp:3424`).
+
+Expected: copies (10.3 s at `-ub 8192`) hide behind compute (16.9 s) -> ~16.9 s for 22,962 tokens =
+**~1,359 t/s**, from 805. The one-whole-block copy also removes the fragmentation that currently
+splits each layer into ~250 runs per expert tensor.
 
 ### What to fix, in value order (WRITTEN BEFORE THE CORRECTIONS ABOVE — items 1 and 3 are void)
 

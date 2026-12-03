@@ -148,7 +148,9 @@ coalesces); and the 0.1%-overlap finding may be a rocprofv3 queue-interception a
 | | |
 |---|---|
 | `-ub` 2048 → 4096, **cache unchanged**, production MTP config | **580.2 → 698.7 t/s, +20.4%** — no decode cost, but +818 MiB VRAM (~500 MiB left on the card); promotion to models.yaml is a headroom call, pending |
-| `-ub` 8192 | OOM in the MTP config; the earlier 8192 result needed the cache shrunk, which bought nothing |
+| `-ub` 8192 | OOM in the MTP config. With the cache sacrificed (nospec, cache 2000) it peaks at **805.4 t/s**, and `-ub` 16384 is *worse* (755.7); 32768 OOMs at any cache size |
+| expert cache size vs prefill | **irrelevant**: at fixed `-ub` 4096, cache 11000 = 724.8 vs cache 2000 = 760.4 t/s |
+| Strata's `--prefill auto` on this card | **32768**-token chunks, afforded by borrowing the expert cache's VRAM. **Not worth copying**: llama's prompt buffers cost ~0.449 MiB/token so 32768 needs ~21.7 GiB, and the benefit saturates at 8192 anyway |
 | …despite cutting net expert traffic ~3.3× | so **expert traffic is not the dominant term** |
 | profiler cost on this arm | **−25%** (645.6 unprofiled vs 483.3 profiled) |
 | prefill scales linearly in tokens | 481.7 t/s at 9.4K vs 483.3 at 23K profiled — so ~10K is a valid fast iteration size |
@@ -177,7 +179,7 @@ the larger term**: 16.9 s of the 27.3 s accounted.
 |---|---|---|
 | baseline | 645.6 | |
 | `-ub 8192` + smaller cache | **783.6** | **banked, no code** |
-| + copy/compute overlap (double-buffering, doc 05's original proposal) | **~1,359** | 22,962 / 16.9 s |
+| + copy/compute overlap (double-buffering, doc 05's original proposal) | **~1,359** | 22,962 / 16.9 s — **the one remaining prefill lever**; design note in 05 |
 | Strata | 1,690–1,950 | |
 
 **Verdict: both halves are viable.** Prefill's route is ~2.1× from here to ~1.25–1.4× of Strata, by
