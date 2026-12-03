@@ -384,6 +384,54 @@ static __global__ void concat_state_update_f32(
     }
 }
 
+// Tiled variant of the above for the prefill shapes, where `b` is a transposed view: measured
+// b[T, C] with nb0 = C floats and nb1 = 1, so in the flat kernel every thread of a warp reads a
+// different cache line and the kernel runs ~17x off bandwidth (139 MiB in ~3.3 ms; doc 05).
+//
+// Each block moves one CONCAT_SU_TILE x CONCAT_SU_TILE tile through LDS: read mapped along i1 (where
+// b is contiguous), write mapped along i0 (where the output and the new state are contiguous), so
+// both sides coalesce. The `a` region is only na0 (3-9) columns wide, so its strided read here is a
+// rounding error on the total.
+//
+// Pure data movement, no reduction: the output must be bit-identical to the flat kernel.
+#define CONCAT_SU_TILE 32
+#define CONCAT_SU_ROWS 8
+static __global__ void __launch_bounds__(CONCAT_SU_TILE*CONCAT_SU_ROWS) concat_state_update_tiled_f32(
+        const float * a, const int64_t na0, const int64_t sa1,
+        const float * b, const int64_t sb0, const int64_t sb1,
+        float * out, const int64_t n0, const int64_t n1,
+        float * state, const int64_t offs, const int64_t nv0) {
+    ggml_cuda_pdl_lc();
+    __shared__ float tile[CONCAT_SU_TILE][CONCAT_SU_TILE + 1]; // +1: no LDS bank conflicts on the transpose
+    const int64_t t0 = (int64_t) blockIdx.x*CONCAT_SU_TILE;
+    const int64_t t1 = (int64_t) blockIdx.y*CONCAT_SU_TILE;
+
+    ggml_cuda_pdl_sync();
+    // read: threadIdx.x walks i1, which is contiguous in b (sb1 == 1 in the prefill shapes)
+    for (int k = 0; k < CONCAT_SU_TILE; k += CONCAT_SU_ROWS) {
+        const int64_t i0 = t0 + threadIdx.y + k;
+        const int64_t i1 = t1 + threadIdx.x;
+        if (i0 < n0 && i1 < n1) {
+            tile[threadIdx.y + k][threadIdx.x] =
+                i0 < na0 ? a[i0 + i1*sa1] : b[(i0 - na0)*sb0 + i1*sb1];
+        }
+    }
+    __syncthreads();
+
+    // write: threadIdx.x walks i0, which is contiguous in out (idx = i0 + i1*n0) and in state
+    for (int k = 0; k < CONCAT_SU_TILE; k += CONCAT_SU_ROWS) {
+        const int64_t i0 = t0 + threadIdx.x;
+        const int64_t i1 = t1 + threadIdx.y + k;
+        if (i0 < n0 && i1 < n1) {
+            const float v = tile[threadIdx.x][threadIdx.y + k];
+            out[i0 + i1*n0] = v;
+            if (i0 >= offs && i0 < offs + nv0) {
+                state[(i0 - offs) + i1*nv0] = v;
+            }
+        }
+    }
+}
+
 bool ggml_cuda_op_concat_state_update(ggml_backend_cuda_context & ctx, ggml_tensor * concat, const ggml_tensor * view,
                                       ggml_tensor * cpy) {
     const ggml_tensor * a     = concat->src[0];
@@ -421,6 +469,27 @@ bool ggml_cuda_op_concat_state_update(ggml_backend_cuda_context & ctx, ggml_tens
     }
 
     const int64_t n = n0*n1;
+
+    // the tiled path when `b`'s dim-0 stride makes the flat kernel's read uncoalesced, and the tile
+    // is worth the LDS round trip. LLAMA_CONCAT_SU_TILED=0 forces the flat kernel (for A/B).
+    static const bool tiled_allowed = []() {
+        const char * e = getenv("LLAMA_CONCAT_SU_TILED");
+        return e == nullptr || e[0] != '0';
+    }();
+    const bool tiled = tiled_allowed &&
+                       b->nb[0] / sizeof(float) > 1 && n0 >= CONCAT_SU_TILE && n1 >= CONCAT_SU_TILE;
+    if (tiled) {
+        const ggml_cuda_kernel_launch_params lp(
+            dim3((n0 + CONCAT_SU_TILE - 1) / CONCAT_SU_TILE, (n1 + CONCAT_SU_TILE - 1) / CONCAT_SU_TILE, 1),
+            dim3(CONCAT_SU_TILE, CONCAT_SU_ROWS, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(concat_state_update_tiled_f32, lp,
+            (const float *) a->data, a->ne[0], (int64_t) (a->nb[1] / sizeof(float)),
+            (const float *) b->data, (int64_t) (b->nb[0] / sizeof(float)), (int64_t) (b->nb[1] / sizeof(float)),
+            (float *) concat->data, n0, n1,
+            (float *) state->data, (int64_t) (view->view_offs / sizeof(float)), view->ne[0]);
+        return true;
+    }
+
     const int block_size = CUDA_CONCAT_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params(dim3((n + block_size - 1) / block_size, 1, 1),
                                                       dim3(block_size, 1, 1), 0, ctx.stream());
