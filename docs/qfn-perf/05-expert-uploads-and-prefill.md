@@ -162,7 +162,9 @@ if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
 **Every chunk re-uploads the whole expert set (~28 GiB) regardless of its size**, so a 17- or
 47-token chunk costs as much PCIe traffic as a full one. That is what makes the breaks expensive.
 
-Measured, 22,962-token cold prefill, `args-nospec`, **expert cache left at 11000** (so no decode cost):
+Measured, 22,962-token cold prefill, `args-nospec`, **expert cache left at 11000** (so no decode cost).
+**These are diagnostic, not a recommended config** - see the reuse measurement below, which rules
+`ckpt 0` out:
 
 | `-ub` | `--ctx-checkpoints` | prefill t/s | VRAM | chunk deltas |
 |---|---|---|---|---|
@@ -179,10 +181,32 @@ Measured, 22,962-token cold prefill, `args-nospec`, **expert cache left at 11000
 - Combined with a bigger ubatch the gain reaches **+53.6%**, still without touching the expert cache,
   but `-ub 6144` leaves only ~400 MiB of headroom.
 
-**Functional cost:** checkpoints let a prompt that *diverges from* or *rewinds within* the cache be
-restored mid-prompt; without one the server falls back to full re-processing
-(`server-context.cpp:4275`). A hybrid model's GDN recurrent state cannot be rolled back by
-truncating KV, which is why the snapshots exist. Appending to a cached prompt does not need them.
+### DO NOT SET `--ctx-checkpoints 0`: it disables prompt-cache reuse entirely (measured)
+
+Three requests in sequence, `-ub 4096`, 12,428-token prompt; `prompt_n` is tokens actually processed:
+
+| | `ckpt 32` | `ckpt 0` |
+|---|---|---|
+| 1. cold | 12,428 tok / 15,599 ms | 12,428 / 14,936 ms |
+| 2. **extension (append a turn)** | **17 tok / 240 ms** (99.9% reused) | **12,441 / 13,192 ms (0% reused)** |
+| 3. divergence (edit an early message) | 10,618 / 12,829 ms (14.6%) | 12,435 / 13,184 ms (0%) |
+
+**A follow-up turn goes 240 ms -> 13,192 ms, 55x slower.** That dwarfs the +11.8% to +53.6% on cold
+prefill, so the table above is **not** a config recommendation.
+
+An earlier note here said "appending to a cached prompt does not need them" - **wrong, and it was
+inferred from the restore path rather than measured.** For a hybrid model, reusing a prefix requires
+restoring the **GDN recurrent state at that exact position**, and the state has since advanced past
+it; the checkpoint is the only thing holding it. A pure-attention model can reuse a prefix by
+truncating KV, so it needs no snapshot - this model cannot. **Prompt caching here *is* checkpoints.**
+
+Consequence for priorities: with 99.9% reuse on appends, cold prefill only costs the **first** message
+of a conversation (and divergent prompts, which reuse ~15%). The README's p50 bench is served warm
+after its first run. So prefill speed matters less for interactive use than the 3.1x gap suggests -
+worth weighing before spending more on it.
+
+**The surgical fix is now the only path**, since `ckpt 0` is off the table: keep checkpoints but stop
+taking 17-token chunks (see below).
 
 **Surgical fix, not yet built:** only break at a user start once the batch has accumulated at least
 some fraction of `n_ubatch`, deferring the checkpoint to the next opportunity instead of taking a
