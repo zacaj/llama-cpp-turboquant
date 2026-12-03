@@ -1,0 +1,36 @@
+== r1-base
+ Gen tok/s : 74.04 Draft accept : 0.63893  code-nt
+ Gen tok/s : 44.72 Draft accept : 0.25021  prose-nt
+   vram used MiB: 19881
+r1-base.log          warm  44.6 | code  52.4  48.2  47.7 | prose  47.2  44.0  43.7
+hit rate = 84.24%
+== r1-rep
+ Gen tok/s : 73.56 Draft accept : 0.66871  code-nt
+ Gen tok/s : 44.55 Draft accept : 0.26091  prose-nt
+   vram used MiB: 19417
+r1-rep.log           warm  48.9 | code  51.8  49.1  48.9 | prose  48.5  45.7  45.1
+hit rate = 84.32%
+== r1-rep114
+ Gen tok/s : 73.91 Draft accept : 0.68224  code-nt
+ Gen tok/s : 44.78 Draft accept : 0.27965  prose-nt
+   vram used MiB: 19802
+r1-rep114.log        warm  44.7 | code  52.6  53.1  48.8 | prose  47.5  45.6  48.8
+hit rate = 85.75%
+== r2-base
+ Gen tok/s : 70.99 Draft accept : 0.64328  code-nt
+ Gen tok/s : 45.7 Draft accept : 0.26443  prose-nt
+   vram used MiB: 19881
+r2-base.log          warm  46.2 | code  52.8  55.0  48.2 | prose  47.8  44.1  44.3
+hit rate = 84.98%
+== r2-rep
+ Gen tok/s : 76.69 Draft accept : 0.71729  code-nt
+ Gen tok/s : 44.47 Draft accept : 0.27529  prose-nt
+   vram used MiB: 19417
+r2-rep.log           warm  46.9 | code  52.2  49.3  50.3 | prose  53.7  45.8  47.1
+hit rate = 84.89%
+== r2-rep114
+ Gen tok/s : 71.49 Draft accept : 0.74007  code-nt
+ Gen tok/s : 39.81 Draft accept : 0.26823  prose-nt
+   vram used MiB: 19817
+r2-rep114.log        warm  45.9 | code  51.3  49.9  57.0 | prose  51.9  52.4  45.9
+hit rate = 85.68%
