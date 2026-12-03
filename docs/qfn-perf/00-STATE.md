@@ -147,6 +147,8 @@ coalesces); and the 0.1%-overlap finding may be a rocprofv3 queue-interception a
 
 | | |
 |---|---|
+| **`--ctx-checkpoints 0`** | **DO NOT USE.** +11.8% cold prefill but **disables prompt-cache reuse entirely**: an appended turn goes 240 ms → 13,192 ms (55×). Hybrid models need the snapshot to restore GDN recurrent state; prompt caching here *is* checkpoints. See 05 |
+| each checkpoint break costs a full expert-set re-upload | the batch is truncated at user-message starts (`server-context.cpp:4505`) and every chunk re-uploads ~28 GiB regardless of size, so 17-token chunks are as expensive as full ones. Surgical fix (defer the break until the batch fills) is the live option |
 | `-ub` 2048 → 4096, **cache unchanged**, production MTP config | **580.2 → 698.7 t/s, +20.4%** — no decode cost, but +818 MiB VRAM (~500 MiB left on the card); promotion to models.yaml is a headroom call, pending |
 | `-ub` 8192 | OOM in the MTP config. With the cache sacrificed (nospec, cache 2000) it peaks at **805.4 t/s**, and `-ub` 16384 is *worse* (755.7); 32768 OOMs at any cache size |
 | expert cache size vs prefill | **irrelevant**: at fixed `-ub` 4096, cache 11000 = 724.8 vs cache 2000 = 760.4 t/s |
