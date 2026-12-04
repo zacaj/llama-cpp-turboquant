@@ -4552,10 +4552,28 @@ private:
                                 return e ? (int32_t) atoi(e) : -1;
                             }();
 
+                            // The tail has two independent parameters and conflating them is a trap: how far
+                            // back it reaches (TAIL) decides whether a given edit is covered at all, while the
+                            // spacing inside it (TAIL_MIN) decides how many expert passes that costs. Measured
+                            // at bulk 8192: a tail of 4096 is strictly dominated by no tail at all - slower
+                            // and the same reuse - because it does not reach back far enough to cover the edit,
+                            // yet still pays for checkpoints past it. With a tail of 8192 and spacing 1024,
+                            // exactly one of the five extra checkpoints did any work.
+                            static const int32_t break_tail_min_env = []() {
+                                const char * e = getenv("LLAMA_CKPT_BREAK_TAIL_MIN");
+                                return e ? (int32_t) atoi(e) : -1;
+                            }();
+
                             const int32_t n_tail    = break_tail_env >= 0 ? break_tail_env : n_ubatch;
                             const bool    in_tail   = pos > slot.task->n_tokens() - n_tail;
-                            const int32_t break_min = break_min_env >= 0 ? break_min_env
-                                                    : (in_tail ? n_ubatch/8 : n_ubatch/2);
+                            // BREAK_MIN sets the bulk threshold only, so raising it does not silently give up
+                            // the late-edit reuse the tail exists to protect. BREAK_MIN=0 still restores the
+                            // old always-break behaviour, tail included.
+                            // bulk defaults to a full ubatch: measured 7 chunks vs 8 at n_ubatch/2, with
+                            // late-edit and append reuse identical, so there is nothing to pay for it
+                            const int32_t bulk_min  = break_min_env >= 0 ? break_min_env : n_ubatch;
+                            const int32_t tail_min  = break_tail_min_env >= 0 ? break_tail_min_env : n_ubatch/8;
+                            const int32_t break_min = in_tail ? std::min(bulk_min, tail_min) : bulk_min;
                             const bool    worth_it  = batch.size() - n_batch_filled_start >= break_min;
 
                             if (pos == last_user_pos ||
