@@ -4296,15 +4296,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE"));
     add_opt(common_arg(
-        {"--spec-adaptive-mode"}, "{heuristic,tps}",
-        string_format("draft-mtp-adaptive depth controller: 'heuristic' climbs/drops on acceptance streaks, "
-                      "'tps' measures round time per depth and picks the depth that maximizes tokens/s "
-                      "(default: %s)", params.speculative.draft.adaptive_tps ? "tps" : "heuristic"),
+        {"--spec-adaptive-mode"}, "{auto,heuristic,tps,ema}",
+        string_format("draft-mtp-adaptive depth controller: 'auto' rotates each request through ema, tps and a fixed "
+                      "depth (for comparing them on real traffic); 'heuristic' climbs/drops on acceptance streaks; "
+                      "'tps' measures round time per depth and picks the depth that maximizes tokens/s; "
+                      "'ema' sizes the draft from an exponential moving average of accepted tokens "
+                      "(default: %s)", params.speculative.draft.adaptive_auto ? "auto" : params.speculative.draft.adaptive_tps ? "tps" : params.speculative.draft.adaptive_ema ? "ema" : "heuristic"),
         [](common_params & params, const std::string & value) {
-            if (value == "heuristic") {
+            params.speculative.draft.adaptive_auto = false;
+            if (value == "auto") {
+                params.speculative.draft.adaptive_auto = true;
                 params.speculative.draft.adaptive_tps = false;
+                params.speculative.draft.adaptive_ema = false;
+            } else if (value == "heuristic") {
+                params.speculative.draft.adaptive_tps = false;
+                params.speculative.draft.adaptive_ema = false;
             } else if (value == "tps") {
                 params.speculative.draft.adaptive_tps = true;
+                params.speculative.draft.adaptive_ema = false;
+            } else if (value == "ema") {
+                params.speculative.draft.adaptive_tps = false;
+                params.speculative.draft.adaptive_ema = true;
             } else {
                 throw std::invalid_argument("invalid value");
             }
