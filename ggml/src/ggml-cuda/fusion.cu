@@ -194,6 +194,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(const ggml_tensor * ffn
     if (ffn_up->op != GGML_OP_MUL_MAT || ffn_gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
         return false;
     }
+    // the gate MUL_MAT runs on its own and the epilogue of the up one takes no weight scale
+    if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
+        return false;
+    }
     if (glu->src[0] != ffn_gate || glu->src[1] != ffn_up || ggml_get_op_params_i32(glu, 1) != 0) {
         return false;
     }
@@ -246,7 +250,9 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     if (!is_pair(gate, up, routed_idx) || !is_pair(shared_gate, shared_up, shared_idx) ||
             !ggml_cuda_should_fuse_mul_mat(up, gate, routed) ||
             !ggml_cuda_should_fuse_mul_mat(shared_up, shared_gate, shared) ||
+            // the fused kernel passes no weight scales
             ggml_get_src_scale(up, 0) || ggml_get_src_scale(shared_up, 0) ||
+            ggml_get_src_scale(gate, 0) || ggml_get_src_scale(shared_gate, 0) ||
             !up->src[0]->buffer ||
             !ggml_is_quantized(up->src[0]->type)) {
         return false;
