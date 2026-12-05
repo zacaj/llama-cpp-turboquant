@@ -1998,6 +1998,16 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
+llama_moe_cache::counters llama_moe_cache::get_counters() const {
+    counters c;
+    for (const auto * st : { &pimpl->stats_small, &pimpl->stats_large }) {
+        c.hits   += st->hits;
+        c.misses += st->misses;
+        c.cpu    += st->cpu;
+    }
+    return c;
+}
+
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }

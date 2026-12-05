@@ -1727,6 +1727,16 @@ extern "C" {
     LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
     LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
 
+    // MoE expert cache lookup counters, cumulative since the context was created (all zero if the cache is disabled)
+    // hits: experts read from the device cache; misses: experts not in the cache (includes cpu); cpu: misses computed on the CPU
+    // a request's share is the difference between two calls around it, but the context is shared by all slots
+    struct llama_moe_cache_stats {
+        uint64_t hits;
+        uint64_t misses;
+        uint64_t cpu;
+    };
+    LLAMA_API struct llama_moe_cache_stats llama_moe_cache_get_stats(const struct llama_context * ctx);
+
     // NOTE: the following work only with samplers constructed via llama_sampler_chain_init
     LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
     LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);

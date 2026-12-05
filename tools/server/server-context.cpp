@@ -2084,7 +2084,7 @@ private:
             slot.init_sampler();
             slot.sampled = LLAMA_TOKEN_NULL;
             slot.i_batch = -1;
-            slot.stats.update_prompt_start();
+            slot.stats.update_prompt_start(llama_moe_cache_get_stats(ctx_tgt));
             slot.state = SLOT_STATE_GENERATING;
             send_partial_response(slot, {}, false, true);
         }
@@ -2094,7 +2094,7 @@ private:
             slot.rt = std::make_unique<server_realtime_slot>(ctx_tgt, mctx, slot.id, slot.n_ctx, slot.task->params.sampling,
                                                              queue_results, slot.task->id, slot.task->index);
             slot.prompt_clear();
-            slot.stats.update_prompt_start();
+            slot.stats.update_prompt_start(llama_moe_cache_get_stats(ctx_tgt));
             slot.state      = SLOT_STATE_GENERATING;
             slot.audio_wait = true;
             send_partial_response(slot, {}, false, true);
@@ -4022,7 +4022,7 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
-                        slot.stats.update_prompt_start();
+                        slot.stats.update_prompt_start(llama_moe_cache_get_stats(ctx_tgt));
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4427,7 +4427,7 @@ private:
 
                         metrics_queue_prompt(n_tokens_out);
                         slot.stats.n_prompt_processed += n_tokens_out;
-                        slot.stats.update_prompt_last();
+                        slot.stats.update_prompt_last(llama_moe_cache_get_stats(ctx_tgt));
 
                         // add the mtmd chunk to cache
                         {
@@ -4943,14 +4943,14 @@ private:
             slot.stats.n_gen += 1;
 
             if (slot.stats.n_gen == 1) {
-                slot.stats.update_prompt_last();
+                slot.stats.update_prompt_last(llama_moe_cache_get_stats(ctx_tgt));
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
                 slot.n_draft_tokens_last   = 0;
                 slot.n_draft_accepted_last = 0;
             }
 
-            slot.stats.update_gen_last();
+            slot.stats.update_gen_last(llama_moe_cache_get_stats(ctx_tgt));
 
             completion_token_output result;
             result.tok          = id;
@@ -5069,7 +5069,7 @@ private:
             }
             slot.spec_is_replay = false;
 
-            slot.stats.update_gen_last();
+            slot.stats.update_gen_last(llama_moe_cache_get_stats(ctx_tgt));
 
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
