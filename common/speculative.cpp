@@ -15,6 +15,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <ctime>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -2132,6 +2134,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool tps      = false;
     std::vector<common_speculative_adaptive>     adaptive_ctrl; // [n_seq]
     std::vector<common_speculative_adaptive_tps> tps_ctrl;      // [n_seq]
+    // EMA draft-length mode (--spec-adaptive-mode ema), see common_speculative_adaptive_ema
+    bool ema = false;
+
+    // per-sequence controller mode. Non-auto: every sequence follows the global flags above. Auto
+    // (--spec-adaptive-mode auto): each new request takes the next of ema, tps, fixed in rotation.
+    enum : uint8_t { MODE_FIXED = 0, MODE_EMA = 1, MODE_TPS = 2, MODE_HEUR = 3 };
+    std::vector<uint8_t> seq_mode;   // [n_seq]
+    bool auto_mode   = false;
+    int  auto_next   = 0;
+    int  auto_fixed_n = 3;           // fixed-depth arm depth in auto mode (env LLAMA_SPEC_AUTO_FIXED_N)
+    bool m_fixed(llama_seq_id s) const { return seq_mode[s] == MODE_FIXED; }
+    bool m_ema(llama_seq_id s)   const { return seq_mode[s] == MODE_EMA; }
+    bool m_tps(llama_seq_id s)   const { return seq_mode[s] == MODE_TPS; }
+    bool m_heur(llama_seq_id s)  const { return seq_mode[s] == MODE_HEUR; }
+    static const char * mode_name(uint8_t m) {
+        switch (m) { case MODE_EMA: return "ema"; case MODE_TPS: return "tps"; case MODE_HEUR: return "heuristic"; default: return "fixed"; }
+    }
+    std::vector<common_speculative_adaptive_ema> ema_ctrl;     // [n_seq]
     std::vector<int64_t> t_round_start; // [n_seq] ggml_time_us() at the last draft() start
     std::vector<uint8_t> round_pending; // [n_seq] a round is open and its time can be recorded
     std::vector<uint8_t> round_shadow;  // [n_seq] this round drafted an extra unverified token
@@ -2139,6 +2159,52 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int> last_accepted;     // [n_seq] n_accepted of the last verify
     std::vector<int> n_last;            // [n_seq] tokens drafted in the most recent draft()
     std::vector<int> n_cap;             // [n_seq] depth cap used in the most recent draft()
+
+    // per-request counters, written as one JSON line to $LLAMA_SPEC_STATS_FILE when the slot starts a new
+    // request (begin) and at shutdown. Costs a few integer adds per verify; nothing is written per round.
+    struct seq_stats {
+        long verifies = 0, drafted = 0, accepted = 0, depth_changes = 0, shrinks0 = 0;
+        int64_t t_first = 0, t_last = 0;   // first draft and last verify of the request (prefill excluded)
+        int  last_depth = -1;
+        long hist[33] = {};
+    };
+    std::vector<seq_stats> sstats;
+    const char * stats_path = nullptr;
+
+    void flush_stats(llama_seq_id seq_id) {
+        if (!stats_path || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        auto & st = sstats[seq_id];
+        if (st.verifies > 0) {
+            const char * mode = mode_name(seq_mode[seq_id]);
+            const long shrinks = m_tps(seq_id) ? (long) tps_ctrl[seq_id].n_shrinks - st.shrinks0 : 0;
+            const double decode_s = (st.t_last > st.t_first) ? (double) (st.t_last - st.t_first) * 1e-6 : 0.0;
+            const double gen_tok = (double) (st.accepted + st.verifies);
+            std::string hist;
+            for (int d = 1; d <= 32; ++d) {
+                if (st.hist[d] > 0) {
+                    hist += string_format("%s\"%d\":%ld", hist.empty() ? "" : ",", d, st.hist[d]);
+                }
+            }
+            if (FILE * f = std::fopen(stats_path, "a")) {
+                std::fprintf(f,
+                    "{\"t\":%lld,\"mode\":\"%s\",\"seq\":%d,\"verifies\":%ld,\"drafted\":%ld,\"accepted\":%ld,"
+                    "\"tokens_per_verify\":%.3f,\"accept_rate\":%.4f,\"decode_s\":%.3f,\"tok_s\":%.2f,"
+                    "\"depth_changes\":%ld,\"shrinks\":%ld,\"depth_hist\":{%s}}\n",
+                    (long long) std::time(nullptr), mode, (int) seq_id, st.verifies, st.drafted, st.accepted,
+                    (double) gen_tok / (double) st.verifies,
+                    st.drafted > 0 ? (double) st.accepted / (double) st.drafted : 0.0,
+                    decode_s, decode_s > 0 ? gen_tok / decode_s : 0.0,
+                    st.depth_changes, shrinks, hist.c_str());
+                std::fclose(f);
+            }
+        }
+        st = seq_stats{};
+        if (m_tps(seq_id)) {
+            st.shrinks0 = tps_ctrl[seq_id].n_shrinks;
+        }
+    }
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false)
         : common_speculative_impl(adaptive ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE : COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2209,6 +2275,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         n_last.assign(n_seq, 0);
         n_cap.assign(n_seq, 0);
+        sstats.assign(n_seq, seq_stats{});
+        stats_path = std::getenv("LLAMA_SPEC_STATS_FILE");
         if (adaptive) {
             if (this->params.n_min_adaptive < 1 || this->params.n_min_adaptive > this->params.n_max) {
                 GGML_ABORT("%s: invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_min_adaptive must be in [1, n_max])",
@@ -2218,9 +2286,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (auto & c : adaptive_ctrl) {
                 c.reset(this->params.n_max, this->params.n_min_adaptive);
             }
+            const bool auto_on = this->params.adaptive_auto;
+            if (const char * e = std::getenv("LLAMA_SPEC_AUTO_FIXED_N")) { auto_fixed_n = std::max(1, std::atoi(e)); }
+            auto_mode = auto_on;
+            if (this->params.adaptive_ema || auto_on) {
+                ema = true;
+                ema_ctrl.assign(n_seq, common_speculative_adaptive_ema());
+                SPC_INF("adaptive draft depth: ema mode, depth range [%d, %d]\n",
+                        std::max(1, this->params.n_min_adaptive), this->params.n_max);
+            }
             SPC_TRC("%s", "adaptive draft depth enabled (draft-mtp-adaptive)\n");
 
-            if (this->params.adaptive_tps) {
+            if (this->params.adaptive_tps || auto_on) {
                 tps = true;
                 tps_ctrl.assign(n_seq, common_speculative_adaptive_tps());
                 for (auto & c : tps_ctrl) {
@@ -2234,6 +2311,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_INF("adaptive draft depth: tps mode, depth range [%d, %d]\n",
                         std::max(1, this->params.n_min_adaptive), this->params.n_max);
             }
+        }
+
+        // starting mode for every sequence: the global choice; auto reassigns per request in begin()
+        {
+            const uint8_t m0 = tps ? MODE_TPS : ema ? MODE_EMA : adaptive ? MODE_HEUR : MODE_FIXED;
+            seq_mode.assign(n_seq, m0);
         }
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
@@ -2260,6 +2343,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            flush_stats(seq_id);
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2278,6 +2364,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        flush_stats(seq_id);
+        if (auto_mode && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            static const uint8_t rota[3] = { MODE_EMA, MODE_TPS, MODE_FIXED };
+            seq_mode[seq_id] = rota[auto_next];
+            auto_next = (auto_next + 1) % 3;
+        }
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
@@ -2309,7 +2401,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // clamped by the per-call context bound from the server
     int draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) {
         int cap = params.n_max;
-        if (tps) {
+        if (m_tps(seq_id)) {
             const int depth_before = tps_ctrl[seq_id].n_cur;
             cap = tps_ctrl[seq_id].next_depth(params.n_max, params.n_min_adaptive);
             const auto & c = tps_ctrl[seq_id];
@@ -2321,8 +2413,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 SPC_TRC("tps draft depth seq %d: %d -> %d%s\n", (int) seq_id, depth_before, c.n_cur, tbl.c_str());
             }
-        } else if (adaptive) {
+        } else if (m_ema(seq_id)) {
+            cap = ema_ctrl[seq_id].next_depth(params.n_max, params.n_min_adaptive);
+        } else if (m_heur(seq_id)) {
             cap = adaptive_ctrl[seq_id].n_cur;
+        } else if (auto_mode) {
+            cap = std::min(params.n_max, auto_fixed_n);
         }
         if (dp.n_max > 0 && dp.n_max < cap) {
             cap = dp.n_max;
@@ -2491,12 +2587,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (stats_path) {
+            // first draft of each request starts its decode clock
+            const int64_t tn = ggml_time_us();
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting && sstats[seq_id].t_first == 0) {
+                    sstats[seq_id].t_first = tn;
+                }
+            }
+        }
+
         if (tps) {
             // close the previous round of every seq that drafts now; n_last still
             // holds the number of tokens that round drafted
             const int64_t t_now = ggml_time_us();
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (!dparams[seq_id].drafting) {
+                if (!dparams[seq_id].drafting || !m_tps(seq_id)) {
                     continue;
                 }
                 auto & c = tps_ctrl[seq_id];
@@ -2533,7 +2639,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             drafting[seq_id] = true;
 
             n_cap[seq_id] = draft_cap(seq_id, dp);
-            if (tps && tps_ctrl[seq_id].want_shadow(n_cap[seq_id], params.n_max) &&
+            if (m_tps(seq_id) && tps_ctrl[seq_id].want_shadow(n_cap[seq_id], params.n_max) &&
                     (dp.n_max <= 0 || n_cap[seq_id] < dp.n_max)) {
                 // one extra draft step past the verified depth; its token is split off
                 // below and judged against the bonus token next round
@@ -2683,7 +2789,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            if (tps && round_shadow[seq_id]) {
+            if (m_tps(seq_id) && round_shadow[seq_id]) {
                 // full depth reached: the last token is the unverified extra one
                 if ((int) dp.result->size() == n_cap[seq_id]) {
                     shadow_tok[seq_id] = dp.result->back();
@@ -2695,7 +2801,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // the adaptive controller decides its own depth, so the generic n_min
             // floor does not apply to it
-            if (!adaptive && dp.result->size() < (size_t) params.n_min) {
+            if (m_fixed(seq_id) && dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
         }
@@ -2708,15 +2814,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // update the adaptive controller only when this implementation produced the
         // accepted draft; on is_other the stats belong to a different speculator
-        if (tps) {
+        if (m_tps(seq_id)) {
             if (is_other) {
                 round_pending[seq_id] = 0;
                 shadow_tok[seq_id]    = -1;
             } else {
-                tps_ctrl[seq_id].observe_accept(n_last[seq_id], n_accepted);
+                if (tps_ctrl[seq_id].observe_accept(n_last[seq_id], n_accepted)) {
+                    // stale-memory shrink fired (LLAMA_SPEC_TPS_SHRINK); log where it happened
+                    static const bool trace_shrink = std::getenv("LLAMA_SPEC_TRACE") != nullptr;
+                    if (trace_shrink) {
+                        SPC_INF("shrink seq %d: drafted %d, accepted %d, depth %d, shrink #%d\n", (int) seq_id,
+                                n_last[seq_id], (int) n_accepted, tps_ctrl[seq_id].n_cur, tps_ctrl[seq_id].n_shrinks);
+                    }
+                }
                 last_accepted[seq_id] = n_accepted;
             }
-        } else if (adaptive && !is_other) {
+        } else if (m_ema(seq_id)) {
+            if (!is_other) {
+                ema_ctrl[seq_id].update(n_accepted);
+            }
+        } else if (m_heur(seq_id) && !is_other) {
             adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted, params.n_max, params.n_min_adaptive);
         }
 
@@ -2725,7 +2842,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (trace && !is_other) {
             SPC_INF("trace seq %d: drafted %d, accepted %d, cap %d, depth %d\n", (int) seq_id,
                     n_last[seq_id], (int) n_accepted, n_cap[seq_id],
-                    tps ? tps_ctrl[seq_id].n_cur : (adaptive ? adaptive_ctrl[seq_id].n_cur : n_cap[seq_id]));
+                    m_tps(seq_id) ? tps_ctrl[seq_id].n_cur : (m_ema(seq_id) ? n_cap[seq_id] : m_heur(seq_id) ? adaptive_ctrl[seq_id].n_cur : n_cap[seq_id]));
+        }
+
+        if (!is_other && n_last[seq_id] > 0 && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            auto & st = sstats[seq_id];
+            const int depth = n_cap[seq_id];
+            st.verifies++;
+            st.drafted  += n_last[seq_id];
+            st.accepted += n_accepted;
+            if (st.last_depth >= 0 && depth != st.last_depth) {
+                st.depth_changes++;
+            }
+            st.last_depth = depth;
+            st.hist[std::min(std::max(depth, 0), 32)]++;
+            st.t_last = ggml_time_us();
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];

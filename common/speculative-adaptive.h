@@ -3,6 +3,48 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+// EMA draft-length controller (draft-mtp-adaptive with --spec-adaptive-mode ema).
+//
+// Tracks an exponential moving average of accepted tokens per draft and sizes the
+// next draft at round(ema), clamped to [n_min, n_max]. A full accept is a censored
+// observation (only a lower bound), so it probes the EMA upward by a fixed step
+// instead of averaging it in; a partial accept is exact and is averaged.
+struct common_speculative_adaptive_ema {
+    static constexpr float alpha = 0.25f; // ~4-round memory
+    static constexpr float probe = 1.0f;  // additive growth on a full accept
+    static constexpr float init  = 2.0f;  // start optimistic
+
+    float acc_ema     = init;
+    int   n_last_draft = 0;
+
+    void reset() {
+        acc_ema      = init;
+        n_last_draft = 0;
+    }
+
+    // draft length for this round
+    int next_depth(int n_max, int n_min) {
+        const int cap   = std::max(1, n_max);
+        const int floor = std::max(1, n_min);
+        const int want  = (int) std::lround(acc_ema);
+        const int n     = std::max(floor, std::min(cap, want));
+        acc_ema      = std::min(acc_ema, (float) cap); // do not let the probe run away
+        n_last_draft = n;
+        return n;
+    }
+
+    void update(int n_accepted) {
+        if (n_last_draft > 0 && n_accepted >= n_last_draft) {
+            acc_ema += probe;
+        } else {
+            acc_ema = (1.0f - alpha) * acc_ema + alpha * (float) n_accepted;
+        }
+        n_last_draft = 0;
+    }
+};
 
 // Adaptive draft depth controller for MTP speculative decoding (draft-mtp-adaptive).
 //
@@ -171,6 +213,25 @@ struct common_speculative_adaptive_tps {
     // content changes faster but reacts to more noise
     float acc_decay = 1.0f - 1.0f / ACC_WINDOW;
     int   min_dwell = MIN_DWELL;
+    // stale-memory reset: after SHRINK_RUN verifies in a row with observed tokens below half of the
+    // prediction, scale the acceptance counts by shrink (0 = off). env LLAMA_SPEC_TPS_SHRINK / _SHRINK_RUN
+    float shrink      = 0.0f;
+    int   shrink_run  = 4;
+    int   miss_run    = 0;
+    // sliding-window trigger: if shrink_window > 0, fire when shrink_run of the last shrink_window verifies missed
+    int      shrink_window = 0;   // env LLAMA_SPEC_TPS_SHRINK_WINDOW
+    // miss test: 0 = observed below half of predicted (default); >0 = depth-aware, observed below
+    // predicted - miss_c*sqrt(n_draft), only when predicted >= miss_min. env LLAMA_SPEC_TPS_MISS_C / _MISS_MIN
+    float miss_c   = 0.0f;
+    float miss_min = 2.0f;
+    unsigned miss_hist     = 0;   // bit i = miss i verifies ago
+    int   n_shrinks   = 0;
+    // probe cadence and backoff cap; env LLAMA_SPEC_TPS_EXPLORE_EVERY / LLAMA_SPEC_TPS_BACKOFF_MAX
+    int explore_base = EXPLORE_EVERY;
+    // largest depth change in one step; env LLAMA_SPEC_TPS_MAX_STEP (default 1). Jumps past one step
+    // need the target depth to have PROBE_SKIP_MIN_W timing samples, so an untested depth is never jumped to
+    int max_step = 1;
+    int backoff_max  = BACKOFF_MAX;
 
     // acceptance: decayed counts for draft position j (1-based)
     float acc_hit[N_DEPTH_MAX + 1] = {};
@@ -205,14 +266,53 @@ struct common_speculative_adaptive_tps {
         };
         acc_decay = 1.0f - 1.0f / (float) env_int("LLAMA_SPEC_TPS_ACC_WINDOW", ACC_WINDOW, 2, 10000);
         min_dwell = env_int("LLAMA_SPEC_TPS_MIN_DWELL", MIN_DWELL, 1, 10000);
+        if (const char * e = std::getenv("LLAMA_SPEC_TPS_SHRINK")) { shrink = (float) std::atof(e); }
+        shrink_run = env_int("LLAMA_SPEC_TPS_SHRINK_RUN", 4, 1, 1000);
+        shrink_window = env_int("LLAMA_SPEC_TPS_SHRINK_WINDOW", 0, 0, 64);
+        if (const char * e = std::getenv("LLAMA_SPEC_TPS_MISS_C")) { miss_c = (float) std::atof(e); }
+        if (const char * e = std::getenv("LLAMA_SPEC_TPS_MISS_MIN")) { miss_min = (float) std::atof(e); }
+        explore_base = env_int("LLAMA_SPEC_TPS_EXPLORE_EVERY", EXPLORE_EVERY, 1, 100000);
+        max_step     = env_int("LLAMA_SPEC_TPS_MAX_STEP", 1, 1, N_DEPTH_MAX);
+        backoff_max  = env_int("LLAMA_SPEC_TPS_BACKOFF_MAX", BACKOFF_MAX, 0, 16);
     }
 
     // feed one verification result
-    void observe_accept(int n_draft, int n_accepted) {
+    // returns true when this verify triggered a stale-memory shrink
+    bool observe_accept(int n_draft, int n_accepted) {
         n_draft    = std::min(n_draft, N_DEPTH_MAX);
         n_accepted = std::min(n_accepted, n_draft);
         if (n_draft <= 0) {
-            return;
+            return false;
+        }
+        bool fired = false;
+
+        // prediction for this verify, from the state before it is observed
+        if (shrink > 0.0f) {
+            const float pred = expected_tokens(n_draft);
+            const float got = (float) (n_accepted + 1);
+            const bool miss = miss_c > 0.0f
+                ? (pred >= miss_min && got < pred - miss_c * std::sqrt((float) n_draft))
+                : got < 0.5f * pred;
+            bool trigger;
+            if (shrink_window > 0) {
+                const unsigned mask = (shrink_window >= 32) ? 0xffffffffu : ((1u << shrink_window) - 1u);
+                miss_hist = ((miss_hist << 1) | (miss ? 1u : 0u)) & mask;
+                trigger = __builtin_popcount(miss_hist) >= shrink_run;
+                if (trigger) miss_hist = 0;
+            } else {
+                trigger = miss && ++miss_run >= shrink_run;
+                if (!miss) miss_run = 0;
+            }
+            if (trigger) {
+                for (int j = 1; j <= N_DEPTH_MAX; ++j) {
+                    acc_hit[j] *= shrink;
+                    acc_try[j] *= shrink;
+                }
+                miss_run = 0;
+                n_dwell  = 0;
+                ++n_shrinks;
+                fired    = true;
+            }
         }
 
         for (int j = 1; j <= N_DEPTH_MAX; ++j) {
@@ -229,6 +329,7 @@ struct common_speculative_adaptive_tps {
         if (n_accepted < n_draft) {
             acc_try[n_accepted + 1] += 1.0f;
         }
+        return fired;
     }
 
     // an unverified extra draft token at position n_draft + 1, judged for free: when
@@ -376,7 +477,7 @@ struct common_speculative_adaptive_tps {
     }
 
     int explore_every() const {
-        return EXPLORE_EVERY << backoff;
+        return explore_base << backoff;
     }
 
     // pick the depth for the next round
@@ -430,7 +531,12 @@ struct common_speculative_adaptive_tps {
         // one step at a time toward the best depth, and not again until the new
         // depth has been held long enough for its estimate to mean something
         if (++n_dwell >= min_dwell && best != n_cur) {
-            n_cur  += (best > n_cur) - (best < n_cur);
+            const int dir  = (best > n_cur) - (best < n_cur);
+            int       step = 1;
+            if (max_step > 1 && t_w[best] >= PROBE_SKIP_MIN_W) {
+                step = std::min(max_step, std::abs(best - n_cur));
+            }
+            n_cur  += dir * step;
             n_dwell = 0;
             if (n_cur_at_probe != 0) {
                 backoff        = 0;
@@ -441,7 +547,7 @@ struct common_speculative_adaptive_tps {
         if (++n_since_explore >= explore_every() && cap > floor) {
             n_since_explore = 0;
             if (n_cur_at_probe != 0) {
-                backoff = std::min(backoff + 1, BACKOFF_MAX);
+                backoff = std::min(backoff + 1, backoff_max);
             }
             n_cur_at_probe = n_cur;
 
