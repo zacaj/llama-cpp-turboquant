@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "speculative-adaptive.h"
 
 #include <algorithm>
 #include <cassert>
@@ -74,6 +75,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-mtp-adaptive", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE},
     {"draft-dflash",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
@@ -2123,10 +2125,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
-    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+    // Adaptive draft depth (draft-mtp-adaptive). Heuristic: hysteresis controller on
+    // full-accept streaks and miss pressure. tps: picks the depth that maximizes
+    // measured tokens/s (see speculative-adaptive.h).
+    bool adaptive = false;
+    bool tps      = false;
+    std::vector<common_speculative_adaptive>     adaptive_ctrl; // [n_seq]
+    std::vector<common_speculative_adaptive_tps> tps_ctrl;      // [n_seq]
+    std::vector<int64_t> t_round_start; // [n_seq] ggml_time_us() at the last draft() start
+    std::vector<uint8_t> round_pending; // [n_seq] a round is open and its time can be recorded
+    std::vector<uint8_t> round_shadow;  // [n_seq] this round drafted an extra unverified token
+    std::vector<llama_token> shadow_tok; // [n_seq] that token (-1: none to judge)
+    std::vector<int> last_accepted;     // [n_seq] n_accepted of the last verify
+    std::vector<int> n_last;            // [n_seq] tokens drafted in the most recent draft()
+    std::vector<int> n_cap;             // [n_seq] depth cap used in the most recent draft()
+
+    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false)
+        : common_speculative_impl(adaptive ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE : COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
     {
+        this->adaptive = adaptive;
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
@@ -2189,6 +2207,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        n_last.assign(n_seq, 0);
+        n_cap.assign(n_seq, 0);
+        if (adaptive) {
+            if (this->params.n_min_adaptive < 1 || this->params.n_min_adaptive > this->params.n_max) {
+                GGML_ABORT("%s: invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_min_adaptive must be in [1, n_max])",
+                        __func__, this->params.n_min_adaptive, this->params.n_max);
+            }
+            adaptive_ctrl.assign(n_seq, common_speculative_adaptive());
+            for (auto & c : adaptive_ctrl) {
+                c.reset(this->params.n_max, this->params.n_min_adaptive);
+            }
+            SPC_TRC("%s", "adaptive draft depth enabled (draft-mtp-adaptive)\n");
+
+            if (this->params.adaptive_tps) {
+                tps = true;
+                tps_ctrl.assign(n_seq, common_speculative_adaptive_tps());
+                for (auto & c : tps_ctrl) {
+                    c.reset(this->params.n_max, this->params.n_min_adaptive);
+                }
+                t_round_start.assign(n_seq, 0);
+                round_pending.assign(n_seq, 0);
+                round_shadow.assign(n_seq, 0);
+                shadow_tok.assign(n_seq, -1);
+                last_accepted.assign(n_seq, 0);
+                SPC_INF("adaptive draft depth: tps mode, depth range [%d, %d]\n",
+                        std::max(1, this->params.n_min_adaptive), this->params.n_max);
+            }
+        }
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         i_last.assign(n_seq, -1);
@@ -2234,6 +2281,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
+        if (tps && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            // the open round (if any) spans the idle gap and the prefill; drop it
+            round_pending[seq_id] = 0;
+            round_shadow[seq_id]  = 0;
+            shadow_tok[seq_id]    = -1;
+        }
+
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -2249,6 +2303,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     "Drafts may degrade.\n",
                     (int) pos_max, N - 1);
         }
+    }
+
+    // effective draft cap for this round: adaptive depth (or the user n_max), then
+    // clamped by the per-call context bound from the server
+    int draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) {
+        int cap = params.n_max;
+        if (tps) {
+            const int depth_before = tps_ctrl[seq_id].n_cur;
+            cap = tps_ctrl[seq_id].next_depth(params.n_max, params.n_min_adaptive);
+            const auto & c = tps_ctrl[seq_id];
+            if (c.n_cur != depth_before) {
+                std::string tbl;
+                for (int n = std::max(1, params.n_min_adaptive); n <= std::min(params.n_max, (int32_t) common_speculative_adaptive_tps::N_DEPTH_MAX); ++n) {
+                    tbl += string_format(" | %d: E=%.2f T=%.1fms n=%.0f %.1ft/s", n,
+                            c.expected_tokens(n), c.round_time(n) / 1000.0f, c.t_w[n], 1e6f * c.rate(n));
+                }
+                SPC_TRC("tps draft depth seq %d: %d -> %d%s\n", (int) seq_id, depth_before, c.n_cur, tbl.c_str());
+            }
+        } else if (adaptive) {
+            cap = adaptive_ctrl[seq_id].n_cur;
+        }
+        if (dp.n_max > 0 && dp.n_max < cap) {
+            cap = dp.n_max;
+        }
+        return cap;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -2412,6 +2491,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (tps) {
+            // close the previous round of every seq that drafts now; n_last still
+            // holds the number of tokens that round drafted
+            const int64_t t_now = ggml_time_us();
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!dparams[seq_id].drafting) {
+                    continue;
+                }
+                auto & c = tps_ctrl[seq_id];
+                // the extra token of the last round is judged by this round's id_last,
+                // the target's bonus pick, but only if every verified token was accepted
+                if (shadow_tok[seq_id] >= 0 && last_accepted[seq_id] == n_last[seq_id]) {
+                    c.observe_shadow(n_last[seq_id], dparams[seq_id].id_last == shadow_tok[seq_id]);
+                }
+                shadow_tok[seq_id] = -1;
+                // a round with an extra draft step is not representative of its depth
+                if (round_pending[seq_id] && !round_shadow[seq_id]) {
+                    c.observe_time(n_last[seq_id], (float) (t_now - t_round_start[seq_id]), dparams[seq_id].pos0);
+                }
+                t_round_start[seq_id] = t_now;
+                round_pending[seq_id] = 1;
+                round_shadow[seq_id]  = 0;
+            }
+        }
+
         batch.clear();
 
         // keep track of which sequences are still drafting
@@ -2427,6 +2531,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+
+            n_cap[seq_id] = draft_cap(seq_id, dp);
+            if (tps && tps_ctrl[seq_id].want_shadow(n_cap[seq_id], params.n_max) &&
+                    (dp.n_max <= 0 || n_cap[seq_id] < dp.n_max)) {
+                // one extra draft step past the verified depth; its token is split off
+                // below and judged against the bonus token next round
+                n_cap[seq_id]++;
+                round_shadow[seq_id] = 1;
+            }
+
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2522,7 +2636,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (n_cap[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2569,15 +2683,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            if (dp.result->size() < (size_t) params.n_min) {
+            if (tps && round_shadow[seq_id]) {
+                // full depth reached: the last token is the unverified extra one
+                if ((int) dp.result->size() == n_cap[seq_id]) {
+                    shadow_tok[seq_id] = dp.result->back();
+                    dp.result->pop_back();
+                }
+            }
+
+            n_last[seq_id] = (int) dp.result->size();
+
+            // the adaptive controller decides its own depth, so the generic n_min
+            // floor does not apply to it
+            if (!adaptive && dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        // update the adaptive controller only when this implementation produced the
+        // accepted draft; on is_other the stats belong to a different speculator
+        if (tps) {
+            if (is_other) {
+                round_pending[seq_id] = 0;
+                shadow_tok[seq_id]    = -1;
+            } else {
+                tps_ctrl[seq_id].observe_accept(n_last[seq_id], n_accepted);
+                last_accepted[seq_id] = n_accepted;
+            }
+        } else if (adaptive && !is_other) {
+            adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted, params.n_max, params.n_min_adaptive);
+        }
+
+        // per-round trace (LLAMA_SPEC_TRACE=1): one line per verify, for following depth against acceptance
+        static const bool trace = std::getenv("LLAMA_SPEC_TRACE") != nullptr;
+        if (trace && !is_other) {
+            SPC_INF("trace seq %d: drafted %d, accepted %d, cap %d, depth %d\n", (int) seq_id,
+                    n_last[seq_id], (int) n_accepted, n_cap[seq_id],
+                    tps ? tps_ctrl[seq_id].n_cur : (adaptive ? adaptive_ctrl[seq_id].n_cur : n_cap[seq_id]));
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -3105,6 +3253,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE: return "draft-mtp-adaptive";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:   return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
@@ -3196,6 +3345,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
@@ -3410,7 +3560,8 @@ common_speculative_init_result::common_speculative_init_result(
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
+                                        std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -3513,7 +3664,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3526,6 +3677,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
@@ -3548,6 +3700,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq, /*adaptive=*/ true));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
