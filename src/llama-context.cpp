@@ -940,6 +940,23 @@ void llama_context::sched_reserve() {
         }
     }
 
+    // LLAMA_GRAPH_SLOTS_RESERVE=1: reserve the compute buffers of every small-width graph slot now, so that no slot
+    // allocates while the server runs (the slots are only created on first use otherwise). Off by default.
+    {
+        static const bool slots_reserve = getenv("LLAMA_GRAPH_SLOTS_RESERVE") && atoi(getenv("LLAMA_GRAPH_SLOTS_RESERVE")) != 0;
+        static const bool slots_off     = getenv("LLAMA_GRAPH_SLOTS") && atoi(getenv("LLAMA_GRAPH_SLOTS")) == 0;
+        if (slots_reserve && !slots_off && !cparams.training) {
+            for (int w = 1; w < (int) gslots.size(); ++w) {
+                graph_slot_switch(w);
+                auto * gf = graph_reserve(w, 1, w, mctx.get(), model.no_alloc());
+                if (!gf) {
+                    throw std::runtime_error(format("failed to reserve compute buffers for the graph slot of width %d", w));
+                }
+            }
+            graph_slot_switch(0);
+        }
+    }
+
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
         ggml_backend_buffer_type_t buft    = backend_buft[i];
