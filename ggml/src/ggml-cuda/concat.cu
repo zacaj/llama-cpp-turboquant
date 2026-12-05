@@ -384,6 +384,49 @@ static __global__ void concat_state_update_f32(
     }
 }
 
+// In-place variant: the recurrent state is read where it lives, so `a` (the old state) and `state` (the new one) are
+// the same rows. One thread owns one row: it loads that row's old state into registers before it writes anything, so no
+// thread reads a value another one has already overwritten. For the short rows of decode / speculative verify.
+#define CONCAT_SU_INPLACE_MAX_A  16
+#define CONCAT_SU_INPLACE_MAX_N0 64
+static __global__ void concat_state_update_inplace_f32(
+        const float * a, const int64_t na0, const int64_t sa1,
+        const float * b, const int64_t sb0, const int64_t sb1,
+        float * out, const int64_t n0, const int64_t n1,
+        float * state, const int64_t offs, const int64_t nv0) {
+    ggml_cuda_pdl_lc();
+    const int64_t i1 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i1 >= n1) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    float old[CONCAT_SU_INPLACE_MAX_A];
+#pragma unroll
+    for (int i0 = 0; i0 < CONCAT_SU_INPLACE_MAX_A; ++i0) {
+        if (i0 < na0) {
+            old[i0] = a[i0 + i1*sa1];
+        }
+    }
+    for (int64_t i0 = 0; i0 < n0; ++i0) {
+        float v;
+        if (i0 < na0) {
+#pragma unroll
+            for (int k = 0; k < CONCAT_SU_INPLACE_MAX_A; ++k) {
+                if (k == i0) {
+                    v = old[k];
+                }
+            }
+        } else {
+            v = b[(i0 - na0)*sb0 + i1*sb1];
+        }
+        out[i0 + i1*n0] = v;
+        if (i0 >= offs && i0 < offs + nv0) {
+            state[(i0 - offs) + i1*nv0] = v;
+        }
+    }
+}
+
 // Tiled variant of the above for the prefill shapes, where `b` is a transposed view: measured
 // b[T, C] with nb0 = C floats and nb1 = 1, so in the flat kernel every thread of a warp reads a
 // different cache line and the kernel runs ~17x off bandwidth (139 MiB in ~3.3 ms; doc 05).
@@ -463,9 +506,24 @@ bool ggml_cuda_op_concat_state_update(ggml_backend_cuda_context & ctx, ggml_tens
         const char * y0 = (const char *) y->data;
         return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
     };
-    if (overlaps(state, a) || overlaps(state, b) || overlaps(state, concat) || overlaps(concat, a) ||
+    // in place: the state read where it lives, each row of the new state exactly the same row of the old one
+    const bool inplace = state->data == a->data && a->nb[1] == (size_t) view->ne[0]*sizeof(float) &&
+                         a->ne[0] <= CONCAT_SU_INPLACE_MAX_A && n0 <= CONCAT_SU_INPLACE_MAX_N0;
+    if ((!inplace && overlaps(state, a)) || overlaps(state, b) || overlaps(state, concat) || overlaps(concat, a) ||
             overlaps(concat, b)) {
         return false;
+    }
+
+    if (inplace) {
+        const int block_size = 128;
+        const ggml_cuda_kernel_launch_params lp(dim3((n1 + block_size - 1) / block_size, 1, 1),
+                                                dim3(block_size, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(concat_state_update_inplace_f32, lp,
+            (const float *) a->data, a->ne[0], (int64_t) (a->nb[1] / sizeof(float)),
+            (const float *) b->data, (int64_t) (b->nb[0] / sizeof(float)), (int64_t) (b->nb[1] / sizeof(float)),
+            (float *) concat->data, n0, n1,
+            (float *) state->data, (int64_t) (view->view_offs / sizeof(float)), view->ne[0]);
+        return true;
     }
 
     const int64_t n = n0*n1;
