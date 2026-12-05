@@ -874,7 +874,8 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_count,
                                                  const int *         out_nodes,
                                                  const int           out_count,
-                                                 const ggml_tensor * may_alias = nullptr) {
+                                                 const ggml_tensor * may_alias = nullptr,
+                                                 const ggml_tensor * src_may_alias = nullptr) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
@@ -902,7 +903,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == may_alias ||
+                if (!src || src->op == GGML_OP_NONE || src == may_alias || src == src_may_alias ||
                     (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
                      ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) && ggml_is_contiguous(may_alias))) {
                     continue;
@@ -1398,10 +1399,16 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu) ||
                 ggml_cuda_should_fuse_mul_mat_vec_q_gate_out(ffn_up, ffn_gate, glu)) {
-            // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            // quantized weights: MMVQ quantizes the shared input to q8_1 in its own buffer before the kernel, so the
+            // GLU output may reuse the input's memory (the allocator does, once the input has no other reader)
+            const ggml_tensor * src1_may_alias = nullptr;
+            if (ffn_up->src[1] == ffn_gate->src[1] && ggml_is_quantized(ffn_up->src[0]->type) &&
+                    ggml_is_quantized(ffn_gate->src[0]->type) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) &&
+                    ggml_cuda_should_fuse_mul_mat_vec_q(ffn_gate)) {
+                src1_may_alias = ffn_up->src[1];
+            }
             int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, nullptr, src1_may_alias);
         }
     }
 
