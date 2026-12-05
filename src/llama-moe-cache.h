@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -50,6 +51,14 @@ public:
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+
+    // cumulative lookup counters since the cache was created (all batch sizes), misses include the CPU ones
+    struct counters {
+        uint64_t hits   = 0;
+        uint64_t misses = 0;
+        uint64_t cpu    = 0;
+    };
+    counters get_counters() const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 

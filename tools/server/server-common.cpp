@@ -166,6 +166,18 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    // only when the MoE cache was used by this request
+    const uint64_t moe_hits   = moe_now.hits   - moe_begin.hits;
+    const uint64_t moe_misses = moe_now.misses - moe_begin.misses;
+    if (moe_hits + moe_misses > 0) {
+        base["moe_cache"] = {
+            {"hits",   moe_hits},
+            {"misses", moe_misses},
+            {"cpu",    moe_now.cpu - moe_begin.cpu},
+            {"hit_rate", (double) moe_hits / (double) (moe_hits + moe_misses)},
+        };
+    }
+
     return base;
 }
 

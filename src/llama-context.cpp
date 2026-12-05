@@ -5259,6 +5259,19 @@ void llama_perf_context_reset(llama_context * ctx) {
     ctx->perf_reset();
 }
 
+llama_moe_cache_stats llama_context::moe_cache_get_stats() const {
+    llama_moe_cache_stats res = { 0, 0, 0 };
+    if (moe_cache) {
+        const auto c = moe_cache->get_counters();
+        res = { c.hits, c.misses, c.cpu };
+    }
+    return res;
+}
+
+struct llama_moe_cache_stats llama_moe_cache_get_stats(const llama_context * ctx) {
+    return ctx->moe_cache_get_stats();
+}
+
 //
 // training
 //
