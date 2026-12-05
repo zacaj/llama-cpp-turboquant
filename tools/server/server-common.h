@@ -470,21 +470,30 @@ struct server_slot_stats {
     int64_t t_prompt_last = 0;
     int64_t t_gen_last    = 0;
 
+    // MoE expert cache counters (llama_moe_cache_get_stats) at the start and at the latest update of this request
+    // the slot's context is shared by all slots, so the delta also counts other slots' lookups made meanwhile
+    llama_moe_cache_stats moe_begin = {0, 0, 0};
+    llama_moe_cache_stats moe_now   = {0, 0, 0};
+
     // can only move one direction: start -> prompt -> gen
-    void update_prompt_start() {
+    void update_prompt_start(llama_moe_cache_stats moe) {
         GGML_ASSERT(t_start == 0);
         t_start = ggml_time_us();
+        moe_begin = moe;
+        moe_now   = moe;
     }
     void set_prompt_last(int64_t t_us) {
         GGML_ASSERT(t_start > 0);
         t_prompt_last = t_us;
     }
-    void update_prompt_last() {
+    void update_prompt_last(llama_moe_cache_stats moe) {
         set_prompt_last(ggml_time_us());
+        moe_now = moe;
     }
-    void update_gen_last() {
+    void update_gen_last(llama_moe_cache_stats moe) {
         GGML_ASSERT(t_prompt_last > 0);
         t_gen_last = ggml_time_us();
+        moe_now    = moe;
     }
 
     // these are time durations
