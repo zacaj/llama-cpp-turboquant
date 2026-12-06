@@ -92,7 +92,7 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | async scheduler inputs + resident PLE | +3.5% | 09 |
 | `LLAMA_Q8_1_PRODUCER_ROWS=8` (producer fusion for multi-row verify batches) | 248 → 163 quantizes/verify, −0.29 ms dead; code 75.6 → 81.0 | 11 |
 | GDN_REPLAY port | −480 MiB VRAM, speed-neutral | 08 |
-| **tail-aware checkpoint break** (mid-prompt breaks need a worthwhile batch; fine only in the tail) | cold prefill **699.6 → 783.9 t/s (+12%)**, chunks 12 → 8, with late-edit reuse, append reuse and late-edit latency all unchanged — Pareto-dominant | 05 |
+| **tail-aware checkpoint break** (mid-prompt breaks need a worthwhile batch; fine spacing only in the tail) | chunks **12 → 7**, cold prefill **699.6 → 868.8 t/s (+24.9%)**, with late-edit reuse, append reuse and both latencies unchanged — Pareto-dominant. `LLAMA_CKPT_BREAK_TAIL=0` gives 4 chunks / 1032.6 t/s (**1.485×**) for +3.2 s on a late edit | 05 |
 
 **Tried and did not work** — do not re-propose without new evidence:
 
@@ -287,6 +287,18 @@ here is QFN-specific; only PLE (2 files) is narrow.**
 8. rocprofv3 timestamps are `CLOCK_MONOTONIC`, **not** `_RAW`. Using RAW puts the host side 0.63 s off.
 9. Kernel *quality* is not the story: llama's total kernel time is only ~20% above Strata's
    (18.4 vs 15.2 ms/token). Do not go hunting for faster matvecs before the dispatch count is down.
+10. **Measure variance before calling anything noise.** Prefill repeat samples land within **0.22%**
+   within a session; the "~5% prefill noise floor" in trap 4b came from a first-run-after-build
+   outlier. A 4.5% effect was nearly discarded as noise on that basis. Take 3 samples; treat the
+   first run after a build as suspect.
+11. **Do the arithmetic before the architecture.** Three wrong conclusions now trace to reasoning
+   about ratios without multiplying anything out: two depth-based cost models in 11, and "the prefill
+   gap is in the kernels" in 05 (the FLOP count showed `mul_mat_q` already at ~20.4 TFLOPS).
+12. **If a knob's settings are dominated on *both* axes at once, it is two knobs.** Tail checkpoint
+   spacing looked like a reuse/speed trade-off until every middle setting lost on both; reach and
+   spacing were independent, and the rule's greedy left-to-right placement made finer spacing produce
+   *worse* reuse. Also: report reuse **latency**, not reuse percentage - spacing 2048 improved the
+   percentage while being 1.4 s slower on the same edit.
 
 ## 7. Tools
 

@@ -415,7 +415,15 @@ So the next step is the deferred checkpoint break (keep checkpoints, defer the u
 until the batch holds a reasonable fraction of `n_ubatch`), *not* kernel work and not the upload path.
 `--ctx-checkpoints 0` is not an acceptable shortcut: 0% prompt reuse, 55x on appends.
 
-### BUILT AND MEASURED 2026-12-03: the checkpoint break fix, +12% cold at no reuse cost
+### BUILT AND MEASURED 2026-12-03: the checkpoint break fix, +24.9% cold at no reuse cost
+
+> The first version of this section reported +12% from a single sample, and a later note dismissed the
+> difference as noise against an apparent 5.5% spread. Both were wrong. Three repeat samples of one
+> config land within **0.22%** (28,229.9 / 28,245.2 / 28,182.4 ms); the 31,276 ms reading that
+> suggested 5.5% was a lone outlier, most likely a first-run-after-build effect, since two immediately
+> following runs of that same config gave 29,546 and 29,555 ms. **Measure variance before calling
+> anything noise.** Final figures below are means of repeat samples.
+
 
 `tools/server/server-context.cpp`, the user-start break in the prompt-fill loop. Two independent break
 sources fragment the prompt; this one was producing the tiny chunks. The min-step guard compares `pos`
@@ -427,22 +435,38 @@ The threshold is **position-dependent**, which turned out to matter more than it
 over the experts costs the same wherever the chunk is, but a checkpoint's *value* is concentrated near
 the end of the prompt, because a divergent edit is almost always to a recent message. Measured chunks
 confirm it: the tiny chunks were early (567 tokens at position 2055, 818 at 7360). So the default is
-`n_ubatch/2` through the bulk and `n_ubatch/8` in the last `n_ubatch` tokens. `LLAMA_CKPT_BREAK_MIN`
-overrides the bulk threshold (0 restores the old behaviour), `LLAMA_CKPT_BREAK_TAIL` the tail size.
+`n_ubatch` through the bulk and `n_ubatch/8` spacing in the last `n_ubatch` tokens. `LLAMA_CKPT_BREAK_MIN`
+sets the bulk threshold (0 restores the old behaviour), `LLAMA_CKPT_BREAK_TAIL` how far back the tail
+reaches, `LLAMA_CKPT_BREAK_TAIL_MIN` the spacing inside it.
 
 Measured on a 24,516-token conversation (`code-25k.json`), four axes via
 `docs/qfn-perf/tools/prefix_reuse.py`:
 
-| policy | cold | late-edit | late-edit reuse | append |
-|---|---|---|---|---|
-| old (`BREAK_MIN=0`) | 35,045 ms (699.6 t/s) | 6,326 ms | 83.1% | 2,312 ms (97.4%) |
-| flat 2048 | 32,314 ms (758.7) | 9,398 ms | 74.9% | 2,307 ms (97.4%) |
-| flat 4096 | 28,319 ms (**865.7**) | 11,161 ms | 66.6% | 2,306 ms (97.4%) |
-| **tail-aware (default)** | 31,276 ms (**783.9**) | **6,320 ms** | **83.1%** | 2,306 ms (97.4%) |
+| policy | chunks | cold | late-edit | late-edit reuse | append |
+|---|---|---|---|---|---|
+| old (`BREAK_MIN=0`) | 12 | 35,244 ms (699.6 t/s) | 6,326 ms | 83.1% | 2,312 ms (97.4%) |
+| **default** (bulk `n_ubatch`, tail 8192/1024) | **7** | **28,219 ms (868.8)** | **6,319 ms** | **83.1%** | 2,308 ms (97.4%) |
+| bulk `n_ubatch/2` (earlier default) | 8 | 29,550 ms (829.9) | 6,275 ms | 83.1% | 2,296 ms (97.4%) |
+| tail spacing 2048 | 6 | 26,647 ms (920.0) | 10,981 ms | 74.9% | 2,290 ms (97.4%) |
+| tail spacing 4096 | 5 | 25,489 ms (961.8) | 11,144 ms | 66.6% | 2,299 ms (97.4%) |
+| tail reach 4096 | 6 | 26,586 ms (922.1) | 12,229 ms | 66.6% | 2,299 ms (97.4%) |
+| **`BREAK_TAIL=0`** (opt-in) | **4** | **23,743 ms (1032.6)** | 9,530 ms | 66.6% | 2,301 ms (97.4%) |
 
-**The tail-aware default is Pareto-dominant over the old behaviour** - better or equal on cold, late
-edit, reuse and append alike. Chunk count 12 -> 8. Flat 4096 is faster cold (+23.7%) but costs 4,835 ms
-on a late edit, so it is left as an opt-in.
+**The default is Pareto-dominant over the old behaviour**: 12 -> 7 chunks, cold +24.9%, with late-edit
+and append latency *and* reuse all unchanged. Nothing is given up for it.
+
+**The Pareto frontier has only two points** - the default and `BREAK_TAIL=0`. Every intermediate tail
+setting is dominated *on both axes at once*, which is the signature of a mis-modelled parameter rather
+than a trade-off curve. The cause: the min-spacing rule places checkpoints **greedily left-to-right**,
+so taking one early blocks a better one later. At spacing 2048 it took position 18379 and thereby
+forfeited 20387, giving *worse* reuse than coarser spacing would have; at 4096 the next break was
+forced to >= 20420, so 20387 was suppressed and reuse fell back to the 16324 checkpoint. Whether a
+useful checkpoint is captured depends on accidental alignment between user-message offsets and the
+spacing grid, so **there is nothing stable to tune here** - do not try to split the difference.
+
+`BREAK_TAIL=0` is the cold-heavy option: 1.485x over the old behaviour (1032.6 t/s) for +3,204 ms on a
+late edit. Appends are 97.4% at *every* setting, because the last user message always breaks
+regardless of threshold - that invariant is what protects the common case.
 
 Two notes on method, both of which nearly produced a wrong conclusion:
 
@@ -453,6 +477,12 @@ Two notes on method, both of which nearly produced a wrong conclusion:
   reusable either way, so it showed 6.0% -> 0% and looked harmless. The *late* edit is the case that
   coarser checkpoints actually cost, and it showed 83.1% -> 66.6% on the flat threshold. The first
   version of this fix was measured only on the early edit and looked free.
+- **Report reuse *latency*, not reuse percentage.** Tail spacing 2048 improved reuse over `BREAK_TAIL=0`
+  (74.9% vs 66.6%) while being *slower* on the same edit (10,981 vs 9,530 ms), because it also added
+  chunks. A policy can look better on the percentage and be worse for the user.
+- **Chunk count is the trustworthy signal; t/s is corroboration.** Boundaries are deterministic and
+  byte-identical across runs, and expert traffic is `n_chunks x expert_set x (1 - f)`. Timings needed
+  repeat sampling to be usable at all.
 
 Flat chunk rates make the mechanism visible: the 1488-token chunk ran at 471 t/s and the 4380-token
 one at 998 t/s - identical expert traffic, more tokens to amortize it over.
