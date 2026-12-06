@@ -664,6 +664,8 @@ struct common_params {
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    int32_t moe_borrow_ub = 0;         // ubatches over this many tokens borrow their compute buffer from the MoE cache, 0 = off
+    bool   graph_slots    = false;     // a graph and compute buffer per small decode width
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -1229,6 +1231,9 @@ struct common_batch {
 // positions continue from the memory, last token always have output_logits set to true
 common_batch common_batch_get_one(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
 common_batch common_batch_get_one(struct llama_context * ctx, const llama_tokens & tokens);
+
+// only for warmup and probe decodes: zeros as the dummy per-token state input (zeros holds the data)
+void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros);
 
 // decodes a single batch of tokens for a prompt and manages session tokens
 //

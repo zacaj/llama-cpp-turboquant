@@ -59,7 +59,7 @@ struct llama_context {
     void sched_reserve();
 
     // one scheduler + graph results per small ubatch width, so speculative verify batches of varying width each
-    // keep a reusable graph (slot 0 is the default path, LLAMA_GRAPH_SLOTS=0 disables the others)
+    // keep a reusable graph (slot 0 is the default path, the others are opt-in: --graph-slots)
     void graph_slot_switch(int w);
     void graph_slots_reset();
 
@@ -218,6 +218,7 @@ struct llama_context {
     void perf_reset();
 
     llama_moe_cache_stats moe_cache_get_stats() const;
+    void moe_cache_reset();
 
     llama_memory_breakdown memory_breakdown() const;
 
@@ -476,8 +477,13 @@ private:
         std::array<llm_graph_result_ptr, 2>   res;
         llm_graph_result *                    active = nullptr;
     };
-    std::array<graph_slot, 9> gslots;
+    // slots 1..8: small decode widths (--graph-slots), GSLOT_BIG: ubatches over borrow_ub tokens (--moe-borrow-ub), whose compute buffer is
+    // borrowed from the MoE cache (backend_buft_big)
+    static constexpr int GSLOT_BIG = 9;
+    std::array<graph_slot, GSLOT_BIG + 1> gslots;
     int gslot_cur = 0;
+    uint32_t borrow_ub = 0;
+    std::vector<ggml_backend_buffer_type_t> backend_buft_big;
 
     llm_graph_result * gf_res_prev_active = nullptr;
 

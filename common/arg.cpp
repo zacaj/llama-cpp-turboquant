@@ -2861,6 +2861,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-borrow-ub"}, "N",
+        "ubatches of more than N tokens get their own compute buffer, borrowed from the last groups of the MoE cache, which\n"
+        "are emptied while they run and refill during generation: a larger -ub for prefill at the VRAM of -ub N (default: 0 = off)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_borrow_ub = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_BORROW_UB"));
+    add_opt(common_arg(
+        {"--graph-slots"},
+        {"--no-graph-slots"},
+        "keep a separate graph and compute buffer for each small decode width (1-8 tokens, e.g. speculative verify batches),\n"
+        "all reserved at startup, so alternating widths do not rebuild the graph (default: disabled)",
+        [](common_params & params, bool value) {
+            params.graph_slots = value;
+        }
+    ).set_env("LLAMA_ARG_GRAPH_SLOTS"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

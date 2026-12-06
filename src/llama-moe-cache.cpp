@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 #include "ggml-moe-cache.h"
+#include "../ggml/src/ggml-backend-impl.h" // --moe-borrow-ub: buffers carved from the MoE cache
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,8 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+
+static llama_moe_cache::impl * borrow_owner = nullptr;
 
 namespace {
 
@@ -93,6 +96,36 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+    }
+
+    // empties all slots and forgets the history: as after init
+    void reset() {
+        clear_slots();
+        std::fill(crf.begin(), crf.end(), 0.0f);
+        std::fill(last_use.begin(), last_use.end(), -1);
+        std::fill(clock.begin(), clock.end(), 0);
+        missed.clear();
+    }
+
+    // empties all slots (no reserved ones), keeping the CRF history
+    void clear_slots() {
+        for (int32_t s = 0; s < n_slots; ++s) {
+            GGML_ASSERT(key_of[s] != reserved);
+            if (key_of[s] >= 0) {
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+            }
+            key_of[s] = -1;
+            prev[s] = s - 1;
+            next[s] = s + 1 < n_slots ? s + 1 : -1;
+        }
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = -1;
+            tail[c] = -1;
+        }
+        head[0] = 0;
+        tail[0] = n_slots - 1;
+        list_of.assign(n_slots, 0);
+        n_filled = 0;
     }
 
     // move slot s to the most recently used end of list c
@@ -649,6 +682,8 @@ struct llama_moe_cache::impl {
         int32_t off_dev        = -1;
 
         std::vector<std::pair<int32_t, int32_t>> swapping; // (slot, key) of the swaps being uploaded
+
+        bool borrowed = false; // its banks back the compute buffer of the large ubatches (--moe-borrow-ub)
     };
 
     struct layer {
@@ -742,6 +777,16 @@ struct llama_moe_cache::impl {
     // device lookups: the misses of small ubatches are resolved and copied on the device (LLAMA_MOE_CACHE_DEVICE=0 disables)
     bool dev_lookup = false;
     int32_t n_expert_model = 0;
+
+    // prefill borrowing (--moe-borrow-ub): the compute buffer of the large ubatches is carved from the banks of the
+    // last groups of the first device, which are emptied while a large graph uses their memory
+    int32_t   borrow_dev_req = -1;     // device of the wrapped buffer type
+    int32_t   borrow_dev    = -1;      // device of the borrowed groups
+    int32_t   borrow_first  = -1;      // first borrowed group, the following groups of the device are borrowed too
+    uint8_t * borrow_base   = nullptr; // the borrowed range: the banks of the borrowed groups
+    size_t    borrow_size   = 0;
+    bool      borrow_active = false;   // the borrowed groups are empty, their memory belongs to the large graphs
+    ggml_backend_buffer_type borrow_buft_w = {}; // the wrapped buffer type of the device
 
     // misses of device lookups computed on the CPU (LLAMA_MOE_CACHE_CPU_THREADS, 0 disables): a graph caches up to
     // cpu_budget of its misses (LLAMA_MOE_CACHE_ADMIT), the others are computed by the CPU workers from the host experts
@@ -1010,6 +1055,15 @@ struct llama_moe_cache::impl {
                 }
                 g.scale_banks.push_back(scale_banks);
             }
+        }
+        // the banks of all groups first, in group order, so that the banks of the last groups are one contiguous range
+        // (see borrow_alloc); the per-layer scalar scales come after them
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.n_slots == 0) {
+                continue;
+            }
+            ggml_context * ctx = devices[g.id].ctx.get();
             for (int32_t il : g.layers) {
                 layer & l = layers[il];
                 l.ig      = (int32_t) ig;
@@ -1610,10 +1664,8 @@ struct llama_moe_cache::impl {
     }
 
     // replay the device lookups of the last graph, then publish the victims of the next one
-    void before_compute(int32_t n_tokens) {
-        if (!dev_lookup) {
-            return;
-        }
+    // waits for the last graph and the swaps, then applies its device lookups and the swaps to the LRUs
+    void drain() {
         for (size_t id = 0; id < dstates.size(); ++id) {
             dev_state & ds = dstates[id];
             if (ds.state == nullptr) {
@@ -1643,7 +1695,15 @@ struct llama_moe_cache::impl {
                     ds.dirty = true;
                 }
             }
+            ds.armed = false;
         }
+    }
+
+    void before_compute(int32_t n_tokens) {
+        if (!dev_lookup) {
+            return;
+        }
+        drain();
         gen++;
         n_graphs++;
         for (size_t id = 0; id < dstates.size(); ++id) {
@@ -1653,6 +1713,10 @@ struct llama_moe_cache::impl {
             }
             for (group & g : groups) {
                 if (g.id != (int32_t) id) {
+                    continue;
+                }
+                if (g.borrowed && borrow_active) {
+                    g.lru.missed.clear();
                     continue;
                 }
                 if (n_swaps_max > 0 && g.max_tokens_dev > 0 && select_swaps(g)) {
@@ -1752,6 +1816,151 @@ struct llama_moe_cache::impl {
                 n_swaps++;
             }
         }
+    }
+
+    // the device tensors of group g: its banks and scale banks
+    template <typename F> static void for_each_bank(const group & g, F f) {
+        for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+            f(g.banks[ip], -1);
+            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                if (g.scale_banks[ip][k] != nullptr) {
+                    f(g.scale_banks[ip][k], k);
+                }
+            }
+        }
+    }
+
+    // picks the last groups of device id whose banks span at least size bytes, returns the start of the range or nullptr
+    uint8_t * borrow_range(int32_t id, size_t size) {
+        if (borrow_dev >= 0 && borrow_dev != id) {
+            return nullptr;
+        }
+        uintptr_t lo = UINTPTR_MAX, hi = 0;
+        int32_t first = -1;
+        for (int32_t ig = (int32_t) groups.size() - 1; ig >= 0 && hi - std::min(lo, hi) < size; --ig) {
+            const group & g = groups[ig];
+            if (g.id != id || g.n_slots == 0) {
+                continue;
+            }
+            for_each_bank(g, [&](const ggml_tensor * t, int) {
+                lo = std::min(lo, (uintptr_t) t->data);
+                hi = std::max(hi, (uintptr_t) t->data + ggml_nbytes(t));
+            });
+            first = ig;
+        }
+        if (first < 0 || hi - lo < size) {
+            return nullptr;
+        }
+        // no other tensor of the device may be in the range
+        for (ggml_tensor * t = ggml_get_first_tensor(devices[id].ctx.get()); t; t = ggml_get_next_tensor(devices[id].ctx.get(), t)) {
+            if (t->view_src != nullptr || t->data == nullptr) {
+                continue;
+            }
+            const uintptr_t a = (uintptr_t) t->data;
+            if (a + ggml_nbytes(t) <= lo || a >= hi) {
+                continue;
+            }
+            bool own = false;
+            for (int32_t ig = first; ig < (int32_t) groups.size() && !own; ++ig) {
+                if (groups[ig].id == id && groups[ig].n_slots > 0) {
+                    for_each_bank(groups[ig], [&](const ggml_tensor * b, int) { own = own || b == t; });
+                }
+            }
+            if (!own) {
+                LLAMA_LOG_WARN("%s: %s is inside the borrowed MoE cache range, not borrowing\n", __func__, t->name);
+                return nullptr;
+            }
+        }
+        int32_t n_layers = 0;
+        for (int32_t ig = first; ig < (int32_t) groups.size(); ++ig) {
+            if (groups[ig].id == id && groups[ig].n_slots > 0) {
+                groups[ig].borrowed = true;
+                n_layers += groups[ig].layers.size();
+            }
+        }
+        borrow_dev   = id;
+        borrow_first = first;
+        borrow_base  = (uint8_t *) lo;
+        borrow_size  = hi - lo;
+        LLAMA_LOG_INFO("%s: large ubatches borrow %.2f MiB of the MoE cache (%d layers) for %.2f MiB of compute buffer\n", __func__,
+            borrow_size/1024.0/1024.0, n_layers, size/1024.0/1024.0);
+        return borrow_base;
+    }
+
+    // back to the state after construction: no cached experts, no history, zero counters (after warmup runs)
+    void reset() {
+        set_borrowed(false);
+        if (dev_lookup) {
+            drain();
+        }
+        for (device & d : devices) {
+            ggml_backend_synchronize(d.backend);
+            if (d.upload) {
+                ggml_backend_synchronize(d.upload.get());
+            }
+        }
+        for (group & g : groups) {
+            if (g.n_slots > 0) {
+                GGML_ASSERT(g.swapping.empty());
+                g.lru.reset();
+            }
+        }
+        for (layer & l : layers) {
+            l.cpu_acc = 0;
+        }
+        for (dev_state & ds : dstates) {
+            ds.dirty = true;
+        }
+        stats_small = {};
+        stats_large = {};
+        stats_copy  = {};
+        n_swaps     = 0;
+        n_graphs    = 0;
+        swap_bytes  = 0;
+    }
+
+    void set_borrowed(bool active) {
+        if (borrow_first < 0 || active == borrow_active) {
+            return;
+        }
+        ggml_backend_t backend = devices[borrow_dev].backend;
+        if (active) {
+            // the last graph, its device lookups and the swaps into the borrowed groups are done before their memory is reused
+            if (dev_lookup) {
+                drain();
+            }
+            ggml_backend_synchronize(backend);
+            if (devices[borrow_dev].upload) {
+                ggml_backend_synchronize(devices[borrow_dev].upload.get());
+            }
+            for (group & g : groups) {
+                if (g.borrowed) {
+                    GGML_ASSERT(g.swapping.empty());
+                    g.lru.clear_slots();
+                    g.lru.missed.clear();
+                }
+            }
+            if ((size_t) borrow_dev < dstates.size()) {
+                dstates[borrow_dev].dirty = true;
+            }
+        } else {
+            // the large graphs are done: empty slots read zeros with a unit input scale (see the constructor)
+            ggml_backend_synchronize(backend);
+            for (group & g : groups) {
+                if (!g.borrowed) {
+                    continue;
+                }
+                for_each_bank(g, [&](ggml_tensor * t, int k) {
+                    if (k == LLAMA_MOE_CACHE_SCALE_INPUT) {
+                        const std::vector<float> ones(ggml_nelements(t), 1.0f);
+                        ggml_backend_tensor_set(t, ones.data(), 0, ggml_nbytes(t));
+                    } else {
+                        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+                    }
+                });
+            }
+        }
+        borrow_active = active;
     }
 
     void replay_logs(size_t id) {
@@ -2105,7 +2314,11 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
 }
 
-llama_moe_cache::~llama_moe_cache() = default;
+llama_moe_cache::~llama_moe_cache() {
+    if (borrow_owner == pimpl.get()) {
+        borrow_owner = nullptr;
+    }
+}
 
 llama_moe_cache::counters llama_moe_cache::get_counters() const {
     counters c;
@@ -2231,6 +2444,60 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
     return pimpl->copy(backend, src, dst, graph);
+}
+
+// --moe-borrow-ub: the buffers of the wrapped buffer type are views of the borrowed banks; it keeps the context and the
+// functions of the device buffer type (so the backend accepts it as its own), only alloc_buffer and the buffers differ
+
+static void * borrow_buffer_get_base(ggml_backend_buffer_t) {
+    return borrow_owner->borrow_base;
+}
+
+static void borrow_buffer_clear(ggml_backend_buffer_t, uint8_t) {
+}
+
+static ggml_backend_buffer_t borrow_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * p = borrow_owner;
+    auto & d = p->devices[p->borrow_dev_req];
+    if (p->borrow_range(p->borrow_dev_req, size) == nullptr) {
+        LLAMA_LOG_WARN("%s: the MoE cache cannot lend %.2f MiB, allocating the compute buffer\n", __func__, size/1024.0/1024.0);
+        return ggml_backend_buft_alloc_buffer(d.buft, size);
+    }
+    ggml_backend_buffer_t parent = d.buf.get();
+    ggml_backend_buffer_i iface = parent->iface;
+    iface.free_buffer = nullptr;
+    iface.get_base    = borrow_buffer_get_base;
+    iface.clear       = borrow_buffer_clear;
+    // the buffer reports the device buffer type: backends compare it by pointer
+    GGML_UNUSED(buft);
+    return ggml_backend_buffer_init(d.buft, iface, parent->context, size);
+}
+
+ggml_backend_buffer_type_t llama_moe_cache::borrow_buft(ggml_backend_buffer_type_t buft) {
+    auto * p = pimpl.get();
+    if (borrow_owner != nullptr && borrow_owner != p) {
+        return nullptr;
+    }
+    for (size_t id = 0; id < p->devices.size(); ++id) {
+        auto & d = p->devices[id];
+        if (d.buft != buft || !d.buf || d.host_bytes == 0) {
+            continue;
+        }
+        borrow_owner      = p;
+        p->borrow_dev_req = (int32_t) id;
+        p->borrow_buft_w  = *buft;
+        p->borrow_buft_w.iface.alloc_buffer = borrow_alloc_buffer;
+        return &p->borrow_buft_w;
+    }
+    return nullptr;
+}
+
+void llama_moe_cache::reset() {
+    pimpl->reset();
+}
+
+void llama_moe_cache::set_borrowed(bool active) {
+    pimpl->set_borrowed(active);
 }
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {

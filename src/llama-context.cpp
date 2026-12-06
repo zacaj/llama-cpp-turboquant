@@ -355,6 +355,8 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_borrow_ub       = params.moe_borrow_ub;
+    cparams.graph_slots         = params.graph_slots;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -595,6 +597,27 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            // --moe-borrow-ub N: ubatches of more than N tokens get their own scheduler, whose compute buffer on the cache
+            // device is borrowed from the MoE cache (its last groups are emptied while they run); only if n_ubatch > N
+            const uint32_t bub = cparams.moe_borrow_ub;
+            if (bub > 0 && bub < cparams.n_ubatch && !model.no_alloc() &&
+                    cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+                backend_buft_big = backend_buft;
+                bool any = false;
+                for (auto & b : backend_buft_big) {
+                    if (auto * w = moe_cache->borrow_buft(b)) {
+                        b   = w;
+                        any = true;
+                    }
+                }
+                if (any) {
+                    borrow_ub = bub;
+                    LLAMA_LOG_INFO("%s: ubatches of more than %u tokens borrow their compute buffer from the MoE cache\n", __func__, borrow_ub);
+                } else {
+                    LLAMA_LOG_WARN("%s: --moe-borrow-ub: no MoE cache device to borrow from\n", __func__);
+                    backend_buft_big.clear();
+                }
+            }
         }
 
         sched_reserve();
@@ -777,7 +800,8 @@ void llama_context::graph_slot_switch(int w) {
 
     auto & g = gslots[w];
     if (!g.sched) {
-        g.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+        auto & bufts = w == GSLOT_BIG ? backend_buft_big : backend_buft;
+        g.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), bufts.data(), backend_ptrs.size(),
                 sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
         ggml_backend_sched_set_copy_callback(g.sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(g.sched.get(), sched_graph_realloc, this);
@@ -823,7 +847,9 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    // with --moe-borrow-ub the larger ubatches run in GSLOT_BIG, reserved at the end
+    const uint32_t n_tokens_big = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = borrow_ub > 0 ? std::min(n_tokens_big, borrow_ub) : n_tokens_big;
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -940,13 +966,25 @@ void llama_context::sched_reserve() {
         }
     }
 
-    // LLAMA_GRAPH_SLOTS_RESERVE=1: reserve the compute buffers of every small-width graph slot now, so that no slot
-    // allocates while the server runs (the slots are only created on first use otherwise). Off by default.
+    if (borrow_ub > 0 && n_tokens_big > n_tokens) {
+        graph_slot_switch(GSLOT_BIG);
+        auto * gf = graph_reserve(n_tokens_big, n_seqs, std::min(n_tokens_big, cparams.n_outputs_max), mctx.get());
+        if (!gf) {
+            throw std::runtime_error("failed to allocate the borrowed compute buffers");
+        }
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            LLAMA_LOG_INFO("%s: %10s compute buffer size of ubatches over %u tokens = %8.2f MiB\n", __func__,
+                ggml_backend_buft_name(backend_buft_big[i]), borrow_ub,
+                ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) / 1024.0 / 1024.0);
+        }
+        graph_slot_switch(0);
+    }
+
+    // --graph-slots: the compute buffers of every small-width graph slot are reserved now, so that no slot allocates
+    // while the server runs
     {
-        static const bool slots_reserve = getenv("LLAMA_GRAPH_SLOTS_RESERVE") && atoi(getenv("LLAMA_GRAPH_SLOTS_RESERVE")) != 0;
-        static const bool slots_off     = getenv("LLAMA_GRAPH_SLOTS") && atoi(getenv("LLAMA_GRAPH_SLOTS")) == 0;
-        if (slots_reserve && !slots_off && !cparams.training) {
-            for (int w = 1; w < (int) gslots.size(); ++w) {
+        if (cparams.graph_slots && !cparams.training) {
+            for (int w = 1; w < GSLOT_BIG; ++w) {
                 graph_slot_switch(w);
                 auto * gf = graph_reserve(w, 1, w, mctx.get(), model.no_alloc());
                 if (!gf) {
@@ -1890,10 +1928,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         // small decode ubatches (e.g. speculative verify batches of varying width) each keep their own graph, so that
         // alternating widths do not rebuild the graph every time (not for MTP contexts: their reuse races the target)
-        static const bool slots_off = getenv("LLAMA_GRAPH_SLOTS") && atoi(getenv("LLAMA_GRAPH_SLOTS")) == 0;
-        const bool use = !slots_off && (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
-            ubatch.n_tokens <= (uint32_t) gslots.size() - 1;
-        graph_slot_switch(use ? (int) ubatch.n_tokens : 0);
+        const bool use = cparams.graph_slots && (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+            ubatch.n_tokens <= (uint32_t) GSLOT_BIG - 1;
+        const bool big = borrow_ub > 0 && gtype == LLM_GRAPH_TYPE_DEFAULT && ubatch.n_tokens > borrow_ub;
+        graph_slot_switch(big ? GSLOT_BIG : use ? (int) ubatch.n_tokens : 0);
+        if (moe_cache) {
+            moe_cache->set_borrowed(big);
+        }
     }
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -4561,6 +4602,8 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_borrow_ub               =*/ 0,
+        /*.graph_slots                 =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5270,6 +5313,17 @@ llama_moe_cache_stats llama_context::moe_cache_get_stats() const {
 
 struct llama_moe_cache_stats llama_moe_cache_get_stats(const llama_context * ctx) {
     return ctx->moe_cache_get_stats();
+}
+
+void llama_context::moe_cache_reset() {
+    if (moe_cache) {
+        synchronize();
+        moe_cache->reset();
+    }
+}
+
+void llama_moe_cache_reset(llama_context * ctx) {
+    ctx->moe_cache_reset();
 }
 
 //

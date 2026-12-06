@@ -1432,7 +1432,7 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
 }
 
 // only for warmup and probe decodes, fill zeros as dummy input
-static void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
+void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
     zeros.assign(llama_model_n_embd_out(model), 0.0f);
     for (int32_t i = 0; i < batch.size(); ++i) {
         batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
@@ -1548,9 +1548,28 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+            // full-size runs: the device memory that grows with the ubatch outside the reserved compute buffers (backend
+            // pools, BLAS workspaces, graph instances) reaches its peak now instead of at the first long prompt
+            const uint32_t n_ub = std::min(llama_n_ubatch(lctx), llama_n_ctx(lctx));
+            std::vector<uint32_t> sizes = { n_ub };
+            if (params.moe_borrow_ub > 0 && (uint32_t) params.moe_borrow_ub < n_ub) {
+                sizes.push_back((uint32_t) params.moe_borrow_ub); // the largest ubatch of the non-borrowing graph
+            }
+            for (uint32_t n : sizes) {
+                if (n <= tmp.size()) {
+                    continue;
+                }
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> full(n, tmp[0]);
+                common_batch fb = common_batch_get_one(lctx, full);
+                common_batch_set_zero_state(fb, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, fb.get());
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
+        llama_moe_cache_reset(lctx); // the warmup's dummy experts would take cache slots and skew its history
         llama_perf_context_reset(lctx);
 
         // reset samplers to reset RNG state after warmup to the seeded state
@@ -1786,6 +1805,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_borrow_ub       = (uint32_t) params.moe_borrow_ub;
+    cparams.graph_slots         = params.graph_slots;
 
     return cparams;
 }
