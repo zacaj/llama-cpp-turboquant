@@ -1559,6 +1559,30 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
 
+        if (spec && ctx_dft && params_base.warmup) {
+            // full-size warmup of the draft context: a target ubatch fed to the drafter, so that the device memory that
+            // grows with its ubatch (backend pools, workspaces, graph instances) peaks now (see common_init_from_params)
+            const uint32_t n = std::min(llama_n_ubatch(ctx_tgt), llama_n_ctx(ctx_tgt));
+            llama_token tok = llama_vocab_bos(vocab);
+            if (tok == LLAMA_TOKEN_NULL) {
+                tok = 0;
+            }
+            std::vector<llama_token> tokens(n, tok);
+            common_batch batch = common_batch_get_one(ctx_tgt, tokens);
+            std::vector<float> zeros;
+            common_batch_set_zero_state(batch, model_tgt, zeros);
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0) {
+                common_speculative_process(spec.get(), batch);
+            } else {
+                SRV_WRN("%s", "draft warmup: the target decode failed, skipping\n");
+            }
+            llama_memory_clear(llama_get_memory(ctx_tgt), true);
+            llama_memory_clear(llama_get_memory(ctx_dft), true);
+            llama_synchronize(ctx_tgt);
+            llama_synchronize(ctx_dft);
+            llama_moe_cache_reset(ctx_tgt);
+        }
+
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {

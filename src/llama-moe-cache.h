@@ -91,8 +91,19 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-private:
+    // --moe-borrow-ub: a buffer type that stands in for buft (a cache device) in the compute buffer of the large ubatches:
+    // its buffer is carved from the banks of the last groups of the device, nullptr if buft is not a cache device
+    ggml_backend_buffer_type_t borrow_buft(ggml_backend_buffer_type_t buft);
+
+    // before building each graph: true if it uses the borrowed buffer, which empties the borrowed groups; false restores them
+    void set_borrowed(bool active);
+
+    // forgets the cached experts, their history and the counters (e.g. after warmup runs)
+    void reset();
+
     struct impl;
+
+private:
     std::unique_ptr<impl> pimpl;
 };
 
