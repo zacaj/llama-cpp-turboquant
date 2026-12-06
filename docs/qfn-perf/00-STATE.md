@@ -88,7 +88,8 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | change | gain | doc |
 |---|---|---|
 | MoE cache: device-side lookup, no host round trip per MoE layer | **~9 ms/token**; 23.3 → 40.5 tok/s no-draft | 01 |
-| per-width graph slots (one scheduler per verify width), `0b0dc26b9` | graph build 1.6 → 0.12 ms, +4–6% | 07 |
+| per-width graph slots (one scheduler per verify width), `0b0dc26b9`; opt-in `--graph-slots` since `cee858aeb` (reserved at init) | graph build 1.6 → 0.12 ms, +4–6% | 07 |
+| prefill borrowing `--moe-borrow-ub 2048` with `-ub 4096`, `cee858aeb` | cold prefill **591–630 → 750–822 t/s (+27%)**, decode and hit rate unchanged, +160 MiB peak VRAM; late edit regresses (open) | 05 |
 | async scheduler inputs + resident PLE | +3.5% | 09 |
 | `LLAMA_Q8_1_PRODUCER_ROWS=8` (producer fusion for multi-row verify batches) | 248 → 163 quantizes/verify, −0.29 ms dead; code 75.6 → 81.0 | 11 |
 | GDN_REPLAY port | −480 MiB VRAM, speed-neutral | 08 |
@@ -181,10 +182,10 @@ coalesces); and the 0.1%-overlap finding may be a rocprofv3 queue-interception a
 |---|---|
 | **`--ctx-checkpoints 0`** | **DO NOT USE.** +11.8% cold prefill but **disables prompt-cache reuse entirely**: an appended turn goes 240 ms → 13,192 ms (55×). Hybrid models need the snapshot to restore GDN recurrent state; prompt caching here *is* checkpoints. See 05 |
 | each checkpoint break costs a full expert-set re-upload | the batch is truncated at user-message starts (`server-context.cpp:4505`) and every chunk re-uploads ~28 GiB regardless of size, so 17-token chunks are as expensive as full ones. Surgical fix (defer the break until the batch fills) is the live option |
-| `-ub` 2048 → 4096, **cache unchanged**, production MTP config | **580.2 → 698.7 t/s, +20.4%** — no decode cost, but +818 MiB VRAM (~500 MiB left on the card); promotion to models.yaml is a headroom call, pending |
+| `-ub` 2048 → 4096, **cache unchanged**, production MTP config | **580.2 → 698.7 t/s, +20.4%** — no decode cost, but +818 MiB VRAM. **Superseded by borrowing** (`--moe-borrow-ub`, +160 MiB): see 05 |
 | `-ub` 8192 | OOM in the MTP config. With the cache sacrificed (nospec, cache 2000) it peaks at **805.4 t/s**, and `-ub` 16384 is *worse* (755.7); 32768 OOMs at any cache size |
 | expert cache size vs prefill | **irrelevant**: at fixed `-ub` 4096, cache 11000 = 724.8 vs cache 2000 = 760.4 t/s |
-| Strata's `--prefill auto` on this card | **32768**-token chunks, afforded by borrowing the expert cache's VRAM. **Not worth copying**: llama's prompt buffers cost ~0.449 MiB/token so 32768 needs ~21.7 GiB, and the benefit saturates at 8192 anyway |
+| Strata's `--prefill auto` on this card | **32768**-token chunks, afforded by borrowing the expert cache's VRAM. The 32k chunk is not worth copying (prompt buffers ~0.449 MiB/token, 32768 needs ~21.7 GiB, benefit saturates at 8192), but **the borrowing is**: built for the 4096 step, see 05 |
 | …despite cutting net expert traffic ~3.3× | so **expert traffic is not the dominant term** |
 | profiler cost on this arm | **−25%** (645.6 unprofiled vs 483.3 profiled) |
 | prefill scales linearly in tokens | 481.7 t/s at 9.4K vs 483.3 at 23K profiled — so ~10K is a valid fast iteration size |
@@ -299,6 +300,14 @@ here is QFN-specific; only PLE (2 files) is narrow.**
    spacing were independent, and the rule's greedy left-to-right placement made finer spacing produce
    *worse* reuse. Also: report reuse **latency**, not reuse percentage - spacing 2048 improved the
    percentage while being 1.4 s slower on the same edit.
+13. **VRAM "used" after a prefill is not the peak, and warmups touch state.** Backend pools, BLAS
+   workspaces, graph instances and lazily created graph slots kept growing after load (290+ MiB at
+   ub4096); measure with `~/tmp/llama-ab/vramgrow.sh` (after load / prefill / decode). The full-size
+   warmup (`cee858aeb`) moves the growth to load (~35 MiB after). And the warmup's dummy inputs filled
+   the MoE cache with junk experts and history, changing greedy output vs `--no-warmup` -
+   `llama_moe_cache_reset()` after the warmups fixes it for target-only decoding. MTP greedy output
+   still differs with/without warmup (some MTP-path state, unlocated; verification is exact, so only
+   the verify widths and hence numerics change). Bench args need `--graph-slots` now (appended).
 
 ## 7. Tools
 
