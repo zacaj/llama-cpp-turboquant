@@ -81,7 +81,7 @@ prefill, cache VRAM traded for the bigger ubatch since the cache is near-useless
 
 Note also the profiler cost here: 645.6 t/s unprofiled vs 483.3 profiled on the same arm, **−25%**.
 
-### `-ub 4096` is worth +20.4% for free, but it costs VRAM headroom (decision pending)
+### `-ub 4096` is worth +20.4% for free, but it costs VRAM headroom (SUPERSEDED: borrowing, below)
 
 The earlier sweep traded MoE-cache VRAM for the bigger ubatch, which would cost decode hit rate.
 Re-run in the **production MTP config** (`args-mtp68k`, drafter loaded, `LLAMA_Q8_1_PRODUCER_ROWS=8`)
@@ -103,7 +103,7 @@ Cheaper variant if headroom is wanted back: `-ub 4096` with `--moe-cache-mib` ~1
 today's level for a ~7% smaller cache; the decode cost of that is unmeasured, though
 `args-p0-c10600`..`c12600` exist for exactly this sweep (doc 08).
 
-### The ubatch saturates at 8192, so Strata's 32k chunk is NOT the lever (and borrowing is not worth building)
+### The ubatch saturates at 8192, so Strata's 32k chunk is NOT the lever (borrowing: see the next section)
 
 Strata runs `--prefill auto` = a **32768**-token chunk on this card
 (`engine/include/strata/core/gfx11_extra.hpp:149`: unset -> 32768 for discrete RDNA3 on Linux; the
@@ -143,7 +143,53 @@ speed a big chunk can actually reach. `args-nospec`, 22,962-token cold prefill:
 sacrifice; borrowing would only buy the 4096 -> 8192 step (~+11%) for a feature that has to reserve
 and refill cache slots. Strata's 32k chunk is a *consequence* of its much leaner per-token prompt
 buffers, not the cause of its prefill speed - copying the number would be cargo-culting a benefit
-that saturates 4x earlier here.
+that saturates 4x earlier here. **(Reversed 2026-12-06 for the 4096 step: see below.)**
+
+### BUILT AND MEASURED 2026-12-06: borrowing works — ub4096 prefill at ub2048's VRAM (`cee858aeb`)
+
+The conclusion of the section above was wrong about the cost side: borrowing is not about the
+4096 -> 8192 step, it is about getting `-ub 4096` **without** its +818 MiB. Built as
+`--moe-borrow-ub N` (opt-in): ubatches of more than N tokens run in their own graph slot
+(`GSLOT_BIG`), whose device compute buffer is carved from the banks of the **last MoE cache groups**.
+
+How it works, and why it is small:
+- **Whole groups, no relayout.** The cache has 10 groups here (1-8 layers each, ~0.23 GiB/layer). All
+  groups' banks are now allocated first, in group order, so the last groups form one contiguous range;
+  `borrow_range` takes groups from the end until the range covers the requested size. At ub4096 it
+  borrows **2793.6 MiB (11 layers) for a 2044.9 MiB buffer**.
+- **Large batches only read the cache** (`copy_experts`, guarded by the slot maps), so emptying a
+  group's slot maps is all it takes for prefill to skip it - no data moves.
+- **Ordering is the whole risk.** Before the large graph is *allocated* (allocation already writes:
+  `init_tensor` pads quantized tensors), `set_borrowed(true)` waits for the last graph, replays its
+  device-lookup logs (they can re-fill slots), finishes the swap uploads, then empties the borrowed
+  groups. After the large graphs, `set_borrowed(false)` syncs and resets their memory to the
+  empty-slot state (zeros, unit input scales). Decode refills them through misses and swaps.
+- **Backend type check.** The wrapped buffer type keeps the device buft's functions and context (so
+  `supports_buft` accepts it), but the borrowed *buffer* must report the real device buft:
+  `ggml_backend_cuda_set_tensor_async` compares `buf->buft` by pointer (first build aborted there).
+
+`ub.sh` A/B, code-25k, MTP config, cache 11000 both, 2 rounds (`~/tmp/llama-ab/borrow/`):
+
+| | ub2048 | ub4096 + `--moe-borrow-ub 2048` |
+|---|---|---|
+| cold prefill (r1 / r2) | 630.1 / 591.3 t/s | **749.7 / 822.1** (+27%) |
+| early edit | 680.1 / 664.9 | **809.0 / 814.6** |
+| late edit (wall) | **5.76 / 4.78 s** (91.6% reused) | 6.81 / 6.62 s (83.3%) |
+| decode code / prose (wtd, r1) | 72.2 / 62.6 | 77.9 / 62.5 |
+| small-ubatch hit rate | 84.3 / 83.8% | 84.0 / 83.7% |
+
+Decode and hit rate are unchanged: ~23% of the cache is emptied per prompt and refilled within a few
+graphs (256 swaps each). Compare the static ub4096 sweep (ub sweep, cache 10000): 70.8 / 55.3 decode,
+hit rate 81.5%.
+
+**Open: the late edit regresses.** Checkpoint tail spacing is `n_ubatch/8`, so ub4096 reuses 83.3% vs
+91.6%; `LLAMA_CKPT_BREAK_TAIL_MIN=256` had no effect (unverified that it is the right knob).
+
+**VRAM, measured after a full-size warmup** (`vramgrow.sh`, peak over load / prefill / decode):
+ub2048 20,226 MiB, ub4096 + borrow 20,386 MiB - the borrow costs **~160 MiB**, not 818. Earlier
+"VRAM used" numbers were read before the graph slots and backend pools reached size, so they
+understate the peak by 290+ MiB (trap 13 in 00).
+
 
 ### The real prefill lever so far: context checkpoints break the batch, and every break re-uploads all experts
 
