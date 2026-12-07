@@ -180,6 +180,10 @@ public:
     bool next()  override;
     bool apply() override;
 
+    // the re-pool list: a reserve normally sizes it for every pool, after an edit regroups them all
+    void reserve_bound(uint32_t n_tokens, uint32_t n_seqs) const override;
+    bool needs_full_reserve() const override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -225,6 +229,9 @@ private:
 
     // unique_ptr because kpool_state is incomplete here.
     std::unique_ptr<kpool_state> kpool_st;
+
+    // reserve contexts: the worst-case re-pool list, 0 otherwise
+    uint32_t n_new_full = 0;
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;

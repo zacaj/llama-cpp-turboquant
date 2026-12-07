@@ -95,6 +95,12 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // a graph reserve context sizes the graph for the memory's worst case; reserve_bound sizes it instead for what a
+    // ubatch of n_tokens normally needs (n_tokens = 0 restores the worst case), and needs_full_reserve tells whether the
+    // current ubatch needs more than that (e.g. the first ubatch after an edit), so it must run in a worst-case graph
+    virtual void reserve_bound(uint32_t n_tokens, uint32_t n_seqs) const { (void) n_tokens; (void) n_seqs; }
+    virtual bool needs_full_reserve() const { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

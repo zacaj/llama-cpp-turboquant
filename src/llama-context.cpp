@@ -1930,7 +1930,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // alternating widths do not rebuild the graph every time (not for MTP contexts: their reuse races the target)
         const bool use = cparams.graph_slots && (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
             ubatch.n_tokens <= (uint32_t) GSLOT_BIG - 1;
-        const bool big = borrow_ub > 0 && gtype == LLM_GRAPH_TYPE_DEFAULT && ubatch.n_tokens > borrow_ub;
+        const bool big = borrow_ub > 0 && gtype == LLM_GRAPH_TYPE_DEFAULT &&
+            (ubatch.n_tokens > borrow_ub || (mctx && mctx->needs_full_reserve()));
         graph_slot_switch(big ? GSLOT_BIG : use ? (int) ubatch.n_tokens : 0);
         if (moe_cache) {
             moe_cache->set_borrowed(big);
@@ -3178,6 +3179,14 @@ ggml_cgraph * llama_context::graph_reserve(
 
     res->reset();
 
+    // with a borrowed big slot, the other slots are reserved for what their ubatches normally need: a ubatch that needs
+    // more (needs_full_reserve, e.g. the first one after an edit) runs in the big slot, see process_ubatch
+    const bool bounded = mctx != nullptr && borrow_ub > 0 && std::min(cparams.n_ctx, cparams.n_ubatch) > borrow_ub &&
+        gslot_cur != GSLOT_BIG;
+    if (bounded) {
+        mctx->reserve_bound(n_tokens, n_seqs);
+    }
+
     auto * gf = model.build_graph(gparams);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
@@ -3209,7 +3218,14 @@ ggml_cgraph * llama_context::graph_reserve(
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+        if (bounded) {
+            mctx->reserve_bound(0, 0);
+        }
         return nullptr;
+    }
+
+    if (bounded) {
+        mctx->reserve_bound(0, 0);
     }
 
     return gf;
