@@ -2001,7 +2001,7 @@ struct llama_moe_cache::impl {
     // the device lookup of the selected experts of layer il for n_tokens tokens, nullptr if not made on the device
     // with x, the misses past the budget are computed on the CPU (the layer must have a doorbell, see has_doorbell)
     ggml_tensor * build_device_lookup(ggml_context * ctx0, int32_t il, ggml_tensor * ids, int64_t n_tokens, ggml_tensor * x) const {
-        if (!dev_lookup || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || layers[il].off_log < 0) {
+        if (!dev_lookup || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || layers[il].off_log < 0 || layer_borrowed(il)) {
             return nullptr;
         }
         const layer & l = layers[il];
@@ -2012,6 +2012,13 @@ struct llama_moe_cache::impl {
         int32_t params[GGML_MOE_CACHE_N_PARAMS];
         lookup_params(il, params);
         return ggml_moe_cache_lookup(ctx0, ids, dstates[g.id].state, x, params);
+    }
+
+    // while large ubatches borrow them, the layers of the borrowed groups have no cache: a graph built then (in the big
+    // slot, which may also run ubatches small enough to use the cache, e.g. --moe-borrow-ub below max_batch) treats them
+    // as uncached, like a large ubatch, instead of reading or filling slots whose memory is the compute buffer
+    bool layer_borrowed(int32_t il) const {
+        return borrow_active && il >= 0 && il < (int32_t) layers.size() && layers[il].ig >= 0 && groups[layers[il].ig].borrowed;
     }
 
     bool has_doorbell(int32_t il) const {
@@ -2098,7 +2105,7 @@ struct llama_moe_cache::impl {
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const {
-        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || layer_borrowed(il)) {
             return nullptr;
         }
         const layer & l = layers[il];
@@ -2114,7 +2121,7 @@ struct llama_moe_cache::impl {
     // the experts of layer il computed on the CPU: I32 [1, n_expert] in host memory, e for these experts, -1 for the others
     // nullptr if no misses of layer il are computed on the CPU for ubatches of n_tokens tokens
     ggml_tensor * get_cpu_map(int32_t il, int64_t n_tokens) const {
-        if (il < 0 || il >= (int32_t) layers.size() || layers[il].cpu_map == nullptr) {
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].cpu_map == nullptr || layer_borrowed(il)) {
             return nullptr;
         }
         // the scheduler would run the CPU part on a device that offloads such batches from host weights
