@@ -7,3 +7,4 @@ def go(n):
 go(100)
 a,b,t=go(150)
 print("WINDOW",a,b,{k:round(t[k],2) for k in t if isinstance(t[k],(int,float)) and k in('predicted_per_second','predicted_ms','predicted_n','prompt_ms','prompt_n','draft_n','draft_n_accepted')})
+print('MOE', t.get('moe_cache'))
