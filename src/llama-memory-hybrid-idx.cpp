@@ -501,9 +501,28 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
+        n_new_full = st.n_new_g;
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
+}
+
+void llama_memory_hybrid_idx_context::reserve_bound(uint32_t n_tokens, uint32_t n_seqs) const {
+    if (n_new_full == 0) {
+        return;
+    }
+    // the bound of kpool_build_state: a ubatch touches at most n_tokens/kpool + 1 pools per sequence
+    const uint32_t n = n_tokens == 0 ? n_new_full : std::min(n_new_full, std::max(n_tokens/mem->get_kpool() + n_seqs, 1u));
+    kpool_st->n_new   = n;
+    kpool_st->n_new_g = n;
+}
+
+bool llama_memory_hybrid_idx_context::needs_full_reserve() const {
+    if (!kpool_st || i_kpool != i_cur) {
+        return false;
+    }
+    const auto & ub = get_ubatch();
+    return kpool_st->n_new_g > ub.n_tokens/mem->get_kpool() + ub.n_seqs_unq;
 }
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
