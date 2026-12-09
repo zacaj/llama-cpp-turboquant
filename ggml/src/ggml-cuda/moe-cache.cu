@@ -414,9 +414,11 @@ static __global__ void moe_cache_merge(const float4 * experts, float4 * dst, con
     const int row = blockIdx.x;
     float4 * d = dst + (int64_t) row*n4;
     if (state[off_log + GGML_MOE_CACHE_L_CPU(max_ids) + row] == 0) {
-        const float4 * src = experts + (int64_t) row*n4;
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-            d[i] = src[i];
+        if (experts != (const float4 *) dst) {
+            const float4 * src = experts + (int64_t) row*n4;
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                d[i] = src[i];
+            }
         }
         return;
     }
