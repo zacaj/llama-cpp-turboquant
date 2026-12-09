@@ -567,7 +567,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0; // not supported by the MoE cache (auto-fill counts as enabled)
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -595,6 +595,35 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        // auto-fill: reserve compute first, then give the rest to the MoE cache
+        if (cparams.moe_cache_size < 0) {
+            sched_reserve();
+
+            // query free VRAM on GPU devices after compute buffers are allocated
+            const int64_t margin_bytes = (-cparams.moe_cache_size); // already in bytes (N * 1024 * 1024 from arg parser)
+            int64_t free_total = 0;
+            for (auto & backend : backends) {
+                auto * dev = ggml_backend_get_device(backend.get());
+                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    size_t free = 0, total = 0;
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    free_total += (int64_t) free;
+                }
+            }
+
+            // reserve space for doorbells, graph instances, BLAS workspace, etc.
+            const int64_t internal_margin = 256LL * 1024 * 1024;
+            const int64_t total_margin = margin_bytes + internal_margin;
+            const int64_t cache_bytes = free_total - total_margin;
+            if (cache_bytes <= 0) {
+                throw std::runtime_error(format("--moe-cache-mib %d: not enough free VRAM (%" PRId64 " MiB free, %" PRId64 " MiB reserved)",
+                    (int)(cparams.moe_cache_size / (1024*1024)), free_total / (1024*1024), total_margin / (1024*1024)));
+            }
+            LLAMA_LOG_INFO("%s: auto-sizing MoE cache: %" PRId64 " MiB free, %" PRId64 " MiB margin (%" PRId64 " user + 256 internal), cache = %" PRId64 " MiB\n",
+                __func__, free_total / (1024*1024), total_margin / (1024*1024), margin_bytes / (1024*1024), cache_bytes / (1024*1024));
+            cparams.moe_cache_size = cache_bytes;
+        }
+
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
             // --moe-borrow-ub N: ubatches of more than N tokens get their own scheduler, whose compute buffer on the cache
@@ -618,6 +647,9 @@ llama_context::llama_context(
                     backend_buft_big.clear();
                 }
             }
+
+            // re-reserve with borrow if the auto-fill path already reserved without it
+            sched_need_reserve = true;
         }
 
         sched_reserve();

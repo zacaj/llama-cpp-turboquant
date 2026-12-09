@@ -56,7 +56,7 @@ struct llama_cparams {
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
-    size_t moe_cache_size;
+    int64_t moe_cache_size;
     float  moe_cache_cpu_share;
     uint32_t moe_borrow_ub;
     bool   graph_slots;

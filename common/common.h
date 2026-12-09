@@ -662,7 +662,7 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    int64_t moe_cache_size     = 0;    // GPU cache size in bytes; 0 = disabled, >0 = explicit, <0 = auto-fill (abs value = MiB to leave free)
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
     int32_t moe_borrow_ub = 0;         // ubatches over this many tokens borrow their compute buffer from the MoE cache, 0 = off
     bool   graph_slots    = false;     // a graph and compute buffer per small decode width
