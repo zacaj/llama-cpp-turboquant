@@ -357,6 +357,8 @@ llama_context::llama_context(
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_borrow_ub       = params.moe_borrow_ub;
     cparams.graph_slots         = params.graph_slots;
+    cparams.kv_stream           = params.kv_stream;
+    cparams.kv_resident_size    = params.kv_resident_size;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -4652,6 +4654,8 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_borrow_ub               =*/ 0,
         /*.graph_slots                 =*/ false,
+        /*.kv_stream                   =*/ false,
+        /*.kv_resident_size            =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

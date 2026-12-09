@@ -5,8 +5,11 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <memory>
 #include <unordered_map>
 #include <vector>
+
+struct llama_kv_stream;
 
 struct llama_cparams;
 struct llama_hparams;
@@ -118,7 +121,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -271,6 +274,8 @@ public:
     // note: used by n-gram input embeddings
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    void set_kv_stream(std::unique_ptr<llama_kv_stream> stream);
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -350,6 +355,9 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // KV streaming: host mirror for the KV cache (Phase 1)
+    std::unique_ptr<llama_kv_stream> kv_stream_state;
 
     size_t total_size() const;
 

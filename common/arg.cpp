@@ -924,6 +924,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
+    if (params.kv_stream && params.kv_resident_size == 0) {
+        throw std::invalid_argument("error: --kv-stream requires --kv-resident-mib\n");
+    }
+
     if (params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
@@ -2858,6 +2862,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_cpu_share = share;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--kv-stream"},
+        "[EXPERIMENTAL] page the KV cache between pinned host RAM and a VRAM pool; requires --kv-resident-mib and -fa on",
+        [](common_params & params) {
+            params.kv_stream = true;
+        }
+    ).set_env("LLAMA_ARG_KV_STREAM"));
+    add_opt(common_arg(
+        {"--kv-resident-mib"}, "N",
+        "with --kv-stream: VRAM budget in MiB for resident KV pages (the rest streams from host RAM)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_resident_size = (size_t) value * 1024 * 1024;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT_MIB"));
     add_opt(common_arg(
         {"--moe-borrow-ub"}, "N",
         "ubatches of more than N tokens get their own compute buffer, borrowed from the last groups of the MoE cache, which\n"

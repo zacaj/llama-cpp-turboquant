@@ -416,6 +416,9 @@ extern "C" {
         uint32_t moe_borrow_ub;     // ubatches of more than this many tokens borrow their device compute buffer from the MoE cache, 0 = off [EXPERIMENTAL]
         bool   graph_slots;         // keep a separate graph and compute buffer per small decode width (1..8), all reserved at init [EXPERIMENTAL]
 
+        bool   kv_stream;           // page the KV cache between pinned host RAM and a VRAM pool [EXPERIMENTAL]
+        size_t kv_resident_size;    // VRAM budget in bytes for resident KV pages (requires kv_stream) [EXPERIMENTAL]
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

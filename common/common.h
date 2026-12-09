@@ -664,6 +664,9 @@ struct common_params {
 
     int64_t moe_cache_size     = 0;    // GPU cache size in bytes; 0 = disabled, >0 = explicit, <0 = auto-fill (abs value = MiB to leave free)
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+
+    bool   kv_stream           = false; // keep KV in host RAM, stream to GPU
+    size_t kv_resident_size    = 0;     // VRAM budget for resident KV pages (bytes)
     int32_t moe_borrow_ub = 0;         // ubatches over this many tokens borrow their compute buffer from the MoE cache, 0 = off
     bool   graph_slots    = false;     // a graph and compute buffer per small decode width
 

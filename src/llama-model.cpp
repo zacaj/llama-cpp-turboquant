@@ -9,6 +9,7 @@
 #include "llama-model-loader.h"
 
 #include "llama-kv-cache.h"
+#include "llama-kv-stream.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
@@ -3418,6 +3419,37 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
 
+                // KV streaming: compute reduced KV size if requested
+                uint32_t kv_size = cparams.n_ctx_seq;
+                std::vector<llama_kv_stream::layer_info> stream_layer_infos;
+                uint32_t stream_pool_cells = 0;
+                bool stream_active = false;
+                if (cparams.kv_stream && cparams.kv_resident_size > 0) {
+                    for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
+                        if (!hparams.has_kv(il)) continue;
+                        const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
+                        const uint32_t n_embd_v_gqa = !cparams.flash_attn ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+                        stream_layer_infos.push_back({
+                            n_embd_k_gqa, n_embd_v_gqa, params.type_k, params.type_v
+                        });
+                    }
+
+                    stream_pool_cells = llama_kv_stream::pool_cells_for(
+                            cparams.kv_resident_size, stream_layer_infos);
+
+                    if (stream_pool_cells > 0 && stream_pool_cells < kv_size) {
+                        LLAMA_LOG_INFO("%s: KV streaming: reducing KV size from %u to %u cells (%.1f MiB resident)\n",
+                                __func__, kv_size, stream_pool_cells,
+                                cparams.kv_resident_size / (1024.0 * 1024.0));
+                        kv_size = stream_pool_cells;
+                        stream_active = true;
+                    } else if (stream_pool_cells >= kv_size) {
+                        LLAMA_LOG_INFO("%s: KV streaming: resident budget fits full context, streaming not needed\n", __func__);
+                    } else {
+                        LLAMA_LOG_WARN("%s: KV streaming: pool_cells = 0, disabling\n", __func__);
+                    }
+                }
+
                 if (llm_arch_is_recurrent(arch)) {
                     res = new llama_memory_recurrent(
                             *this,
@@ -3496,7 +3528,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
                             /* attn_swa_full     */ params.swa_full,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_size,
                             /* attn_n_ubatch     */ cparams.n_ubatch,
                             /* recurrent_type_r  */ GGML_TYPE_F32,
                             /* recurrent_type_s  */ GGML_TYPE_F32,
@@ -3515,7 +3547,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_size,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3536,7 +3568,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_size,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3600,7 +3632,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     cparams.offload_kqv,
                                     params.swa_full,
                                     cparams.kv_unified,
-                                    cparams.n_ctx_seq,
+                                    kv_size,
                                     cparams.n_seq_max,
                                     cparams.n_ubatch,
                                     mem_other,
@@ -3617,7 +3649,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     cparams.offload_kqv,
                                     params.swa_full,
                                     cparams.kv_unified,
-                                    cparams.n_ctx_seq,
+                                    kv_size,
                                     cparams.n_seq_max,
                                     cparams.n_ubatch,
                                     nullptr,
@@ -3637,7 +3669,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 !cparams.flash_attn,
                                 cparams.offload_kqv,
                                 cparams.kv_unified,
-                                cparams.n_ctx_seq,
+                                kv_size,
                                 cparams.n_seq_max,
                                 hparams.n_swa,
                                 hparams.swa_type,
@@ -3645,6 +3677,24 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 filter,
                                 nullptr,
                                 nullptr);
+
+                    }
+                }
+
+                if (stream_active && res) {
+                    llama_kv_cache * kvc = dynamic_cast<llama_kv_cache *>(res);
+                    if (!kvc) {
+                        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(res);
+                        if (hybrid) {
+                            kvc = hybrid->get_mem_attn();
+                        }
+                    }
+                    if (kvc) {
+                        kvc->set_kv_stream(std::make_unique<llama_kv_stream>(
+                                (uint32_t) stream_layer_infos.size(),
+                                stream_pool_cells,
+                                stream_layer_infos,
+                                0));
                     }
                 }
             }
