@@ -1807,6 +1807,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_borrow_ub       = (uint32_t) params.moe_borrow_ub;
     cparams.graph_slots         = params.graph_slots;
+    cparams.kv_stream           = params.kv_stream;
+    cparams.kv_resident_size    = params.kv_resident_size;
 
     return cparams;
 }

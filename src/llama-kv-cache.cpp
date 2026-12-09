@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-kv-stream.h"
 #include "llama-model.h"
 #include "llama-context.h"
 
@@ -61,6 +62,12 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 // llama_kv_cache
 //
+
+llama_kv_cache::~llama_kv_cache() = default;
+
+void llama_kv_cache::set_kv_stream(std::unique_ptr<llama_kv_stream> stream) {
+    kv_stream_state = std::move(stream);
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
