@@ -3793,6 +3793,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
     add_opt(common_arg(
+        {"--req-log-dir"}, "DIR",
+        "directory for request logs: server-configs.tsv and server-requests.tsv (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.req_log_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REQ_LOG_DIR"));
+    add_opt(common_arg(
+        {"--req-log-raw"}, "N",
+        "raw completion dump into DIR/raw: 1 = completions, 2 = also prompt token ids (requires --req-log-dir) (default: 0)",
+        [](common_params & params, int value) {
+            params.req_log_raw = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REQ_LOG_RAW"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {

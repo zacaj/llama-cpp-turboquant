@@ -2,7 +2,7 @@
 
 // Always-on request stats + startup config log, in the same TSV shape as the bench
 // (data/prompt-logger/bench-replay.sh) and aider eval (evals/aider) result files, so rows
-// can be cross-referenced. Enabled by setting LLAMA_REQ_LOG_DIR; writes two files there:
+// can be cross-referenced. Enabled by --req-log-dir (env LLAMA_ARG_REQ_LOG_DIR); writes two files there:
 //
 //   server-configs.tsv   one row per server start: timestamp, config (id), git_head, then one
 //                        column per CLI flag (raw flag name, "yes" for bare flags), like bench.
@@ -10,7 +10,7 @@
 //   server-requests.tsv  one row per finished completion: timestamp, config, model, response_id,
 //                        then stats (pe/tg/draft/... named as in the bench TSV).
 //
-// Optional raw completion dump, LLAMA_REQ_LOG_RAW=1 (or 2):
+// Optional raw completion dump, --req-log-raw 1 (or 2) (env LLAMA_ARG_REQ_LOG_RAW):
 //
 //   raw/<response_id>.json  the completion exactly as the model emitted it, before the
 //                           reasoning/tool-call parser splits it up: raw text (with think tags,
@@ -27,10 +27,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -43,7 +46,7 @@ struct server_reqlog {
     std::string config_id;
     std::string model_name;
     std::mutex  mtx;
-    int         raw_level = 0;    // LLAMA_REQ_LOG_RAW
+    int         raw_level = 0;    // --req-log-raw
     int         argc = 0;
     char **     argv = nullptr;   // stashed by server.cpp before the model loads
 
@@ -92,7 +95,8 @@ struct server_reqlog {
     // flags that are not part of the config identity (same skip list as bench-replay.sh)
     static bool is_skipped_flag(const std::string & k) {
         static const char * skip[] = { "--server", "--host", "--port", "--jinja", "-lv",
-                                       "--log-timestamps", "--log-colors", nullptr };
+                                       "--log-timestamps", "--log-colors",
+                                       "--req-log-dir", "--req-log-raw", nullptr };
         for (int i = 0; skip[i]; i++) {
             if (k == skip[i]) return true;
         }
@@ -110,19 +114,33 @@ struct server_reqlog {
         return s[0] == '-' && s[1] != '\0' && !(s[1] >= '0' && s[1] <= '9');
     }
 
-    // Call once after the model has loaded (uses the stashed argv, which may be null).
-    void init(const std::string & model_path, int n_layers_total) {
-        if (config_id.size()) return; // already logged (model reload after sleep)
-        const char * env = getenv("LLAMA_REQ_LOG_DIR");
-        if (!env || !*env) return;
-        dir = env;
-        model_name = basename_of(model_path);
-        if (const char * raw = getenv("LLAMA_REQ_LOG_RAW")) {
-            raw_level = atoi(raw);
-            if (raw_level > 0) {
-                mkdir((dir + "/raw").c_str(), 0755);
+    // mkdir -p; false (with a message) if the directory cannot be created or written to
+    static bool ensure_dir(const std::string & path) {
+        for (size_t p = 1; p <= path.size(); p++) {
+            if (p < path.size() && path[p] != '/') continue;
+            const std::string part = path.substr(0, p);
+            if (mkdir(part.c_str(), 0755) != 0 && errno != EEXIST) {
+                fprintf(stderr, "llama-server: LLAMA_REQ_LOG_DIR: cannot create '%s': %s\n", part.c_str(), strerror(errno));
+                return false;
             }
         }
+        if (access(path.c_str(), W_OK | X_OK) != 0) {
+            fprintf(stderr, "llama-server: LLAMA_REQ_LOG_DIR: '%s' is not writable: %s\n", path.c_str(), strerror(errno));
+            return false;
+        }
+        return true;
+    }
+
+    // Call once after the model has loaded (uses the stashed argv, which may be null).
+    // Returns false if logging was requested (--req-log-dir) but cannot be set up; the caller must not run.
+    bool init(const std::string & log_dir, int raw, const std::string & model_path, int n_layers_total) {
+        if (config_id.size()) return true; // already logged (model reload after sleep)
+        if (log_dir.empty()) return true;
+        dir = log_dir;
+        if (!ensure_dir(dir)) return false;
+        model_name = basename_of(model_path);
+        raw_level = raw;
+        if (raw_level > 0 && !ensure_dir(dir + "/raw")) return false;
 
         std::vector<std::pair<std::string, std::string>> row;
         for (int i = 1; argv && i < argc; i++) {
@@ -159,6 +177,7 @@ struct server_reqlog {
         config_id = id;
 
         write_config_row(row);
+        return true;
     }
 
     void write_config_row(const std::vector<std::pair<std::string, std::string>> & flags) {

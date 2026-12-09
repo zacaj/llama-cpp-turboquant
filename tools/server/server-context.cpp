@@ -1372,6 +1372,12 @@ private:
             return false;
         }
 
+        if (!server_reqlog::get().init(params_base.req_log_dir, params_base.req_log_raw,
+                                       params_base.model.path, llama_model_n_layer(model_tgt))) {
+            SRV_ERR("%s\n", "request logging (LLAMA_REQ_LOG_DIR) could not be set up, not starting");
+            return false;
+        }
+
         vocab = llama_model_get_vocab(model_tgt);
 
         try {
@@ -2470,6 +2476,27 @@ private:
             }
             server_reqlog::get().log_raw(slot.task->params.oaicompat_cmpl_id,
                                          raw.dump_safe(-1));
+        }
+
+        // one TSV row per finished completion (server-requests.tsv), joined to the prompt-logger dumps by response_id
+        if (server_reqlog::get().enabled()) {
+            server_reqlog::request rq;
+            rq.response_id      = slot.task->params.oaicompat_cmpl_id;
+            rq.slot             = slot.id;
+            rq.prompt_tokens    = (int) slot.task->n_tokens();
+            rq.cached_tokens    = (int) slot.stats.n_prompt_cached;
+            rq.prompt_processed = (int) slot.stats.n_prompt_processed;
+            rq.prompt_ms        = slot.stats.t_prompt_ms();
+            rq.predicted_n      = (int) slot.stats.n_gen;
+            rq.predicted_ms     = slot.stats.t_gen_us() / 1000.0;
+            rq.draft_n          = (int) slot.stats.n_draft_tokens;
+            rq.draft_accepted   = (int) slot.stats.n_draft_accepted;
+            rq.temp             = slot.task->params.sampling.temp;
+            rq.top_p            = slot.task->params.sampling.top_p;
+            rq.top_k            = slot.task->params.sampling.top_k;
+            rq.min_p            = slot.task->params.sampling.min_p;
+            rq.truncated        = slot.truncated;
+            server_reqlog::get().log_request(rq);
         }
 
         // in stream mode, content and tokens are already in last partial chunk
@@ -5801,6 +5828,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
+        // config id of server-configs.tsv / server-requests.tsv (LLAMA_REQ_LOG_DIR); null when request logging is off
+        { "config",                      server_reqlog::get().enabled() ? json(server_reqlog::get().config_id) : json(nullptr) },
         { "modalities",                  json {
             {"vision", meta.has_inp_image},
             {"video",  meta.has_inp_video},

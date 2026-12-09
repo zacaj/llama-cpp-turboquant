@@ -779,6 +779,8 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    std::string req_log_dir;     // --req-log-dir: server-configs.tsv / server-requests.tsv (empty = off)
+    int         req_log_raw = 0; // --req-log-raw: 1 = raw completions into DIR/raw, 2 = also prompt token ids
     std::string media_path; // path to directory for loading media files
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 
