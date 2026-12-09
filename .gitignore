@@ -156,3 +156,6 @@ AGENTS.local.md
 
 # Docker build cache (bind-mounted into cuda.Dockerfile's RUN --mount)
 .buildcache/
+
+# local llama-server logs (request logs, server log); see models.yaml
+/logs/
