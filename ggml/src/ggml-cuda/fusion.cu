@@ -932,6 +932,8 @@ struct ggml_cuda_moe_weighted_reduction_match {
     const ggml_tensor * weights      = nullptr;
     ggml_tensor *       dst          = nullptr;
     int                 node_count   = 0;
+    // when the experts come from a moe_cache_merge, we absorb it into the reduction
+    const ggml_tensor * merge_node   = nullptr; // the MOE_CACHE_MERGE node (for its state/params)
 };
 
 static bool ggml_cuda_match_moe_weighted_reduction(
@@ -2384,6 +2386,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // moe_cache_merge → weighted reduction: absorb the merge into the reduction kernel
+    if (node->op == GGML_OP_MOE_CACHE_MERGE && i + 1 < cgraph->n_nodes) {
+        ggml_cuda_moe_weighted_reduction_match match;
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match)) {
+            // check that the weighted reduction's experts input is this merge node's output
+            if (match.experts == node) {
+                const int total_nodes = 1 + match.node_count; // merge + reduction
+                const int output_idx = i + total_nodes - 1;
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, &output_idx, 1)) {
+                    // the actual experts (from down proj) are merge's src[0]
+                    const ggml_tensor * real_experts = node->src[0];
+                    const ggml_tensor * merge_state  = node->src[2];
+                    const int32_t * merge_params = (const int32_t *) node->op_params;
+                    ggml_cuda_op_moe_weighted_reduction_merge(
+                        *cuda_ctx, real_experts, match.expert_scale, match.weights, match.dst,
+                        merge_state, merge_params);
+                    return total_nodes - 1;
+                }
+            }
+        }
+    }
+
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
@@ -3214,6 +3238,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
+                continue;
+            }
+        }
+
+        // merge + weighted reduction fusion: keep merge's inputs alive
+        if (cgraph->nodes[i]->op == GGML_OP_MOE_CACHE_MERGE && i + 1 < cgraph->n_nodes) {
+            ggml_cuda_moe_weighted_reduction_match match;
+            if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == cgraph->nodes[i]) {
+                ggml_tensor * merge = cgraph->nodes[i];
+                params->add_alloc_dep(params->user_data, merge->src[0], match.dst); // actual experts
+                params->add_alloc_dep(params->user_data, merge->src[2], match.dst); // state
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
+                if (match.expert_scale != nullptr) {
+                    params->add_alloc_dep(
+                        params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+                }
+                i += 1 + match.node_count - 1;
                 continue;
             }
         }
