@@ -53,10 +53,13 @@ public:
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
     // cumulative lookup counters since the cache was created (all batch sizes), misses include the CPU ones
+    // resident: experts held in the device slots now; total: the routed experts of the model (every MoE layer)
     struct counters {
         uint64_t hits   = 0;
         uint64_t misses = 0;
         uint64_t cpu    = 0;
+        uint64_t resident = 0;
+        uint64_t total    = 0;
     };
     counters get_counters() const;
 

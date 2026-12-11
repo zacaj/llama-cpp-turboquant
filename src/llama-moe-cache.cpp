@@ -777,6 +777,7 @@ struct llama_moe_cache::impl {
     // device lookups: the misses of small ubatches are resolved and copied on the device (LLAMA_MOE_CACHE_DEVICE=0 disables)
     bool dev_lookup = false;
     int32_t n_expert_model = 0;
+    uint64_t n_experts_total = 0; // routed experts of the model's MoE layers (counters.total)
 
     // prefill borrowing (--moe-borrow-ub): the compute buffer of the large ubatches is carved from the banks of the
     // last groups of the first device, which are emptied while a large graph uses their memory
@@ -1195,6 +1196,12 @@ struct llama_moe_cache::impl {
             return;
         }
         n_expert_model = (int32_t) model.hparams.n_expert;
+        n_experts_total = 0;
+        for (const auto & L : model.layers) {
+            if (L.ffn_gate_exps || L.ffn_gate_up_exps) {
+                n_experts_total += (uint64_t) n_expert_model;
+            }
+        }
         const int32_t n_layer = (int32_t) layers.size();
         dstates.resize(devices.size());
         if (const char * env = getenv("LLAMA_MOE_CACHE_ADMIT_GAIN")) {
@@ -2334,6 +2341,10 @@ llama_moe_cache::counters llama_moe_cache::get_counters() const {
         c.misses += st->misses;
         c.cpu    += st->cpu;
     }
+    for (const auto & g : pimpl->groups) {
+        c.resident += (uint64_t) g.lru.n_filled;
+    }
+    c.total = pimpl->n_experts_total;
     return c;
 }
 
