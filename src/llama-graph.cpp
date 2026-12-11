@@ -2614,7 +2614,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f) &&
             arch != LLM_ARCH_MISTRAL4 && arch != LLM_ARCH_MELLUM && arch != LLM_ARCH_FLINT && arch != LLM_ARCH_LAGUNA &&
             plain(up_exps) && plain(gate_exps) && plain(down_exps) && plain(gate_up_exps);
-        cache = moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, cur, cpu_ok },
+        cache = moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn,
+                up_exps_b || gate_exps_b || gate_up_exps_b, cur, cpu_ok },
             selected_experts);
         if (moe_overlap != nullptr && cache.slots != nullptr) {
             ggml_build_forward_expand(gf, cache.slots);
