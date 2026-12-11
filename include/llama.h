@@ -1743,10 +1743,13 @@ extern "C" {
     // MoE expert cache lookup counters, cumulative since the context was created (all zero if the cache is disabled)
     // hits: experts read from the device cache; misses: experts not in the cache (includes cpu); cpu: misses computed on the CPU
     // a request's share is the difference between two calls around it, but the context is shared by all slots
+    // resident / total: the experts held in the device cache now, and the routed experts of the whole model (all layers, cached or not)
     struct llama_moe_cache_stats {
         uint64_t hits;
         uint64_t misses;
         uint64_t cpu;
+        uint64_t resident;
+        uint64_t total;
     };
     LLAMA_API struct llama_moe_cache_stats llama_moe_cache_get_stats(const struct llama_context * ctx);
 

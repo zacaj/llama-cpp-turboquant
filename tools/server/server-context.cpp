@@ -5146,6 +5146,7 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+            slot.stats.record_draft_round(n_draft, n_accepted);
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
@@ -5846,6 +5847,21 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "bos_token",                   meta.bos_token_str },
         { "eos_token",                   meta.eos_token_str },
         { "build_info",                  meta.build_info },
+        // the settings the bench records (the same names as the command line flags' values): drafting, its depth, the KV
+        // cache types and the default sampling temperature (spec: the drafters only, "none" when there are none)
+        { "launch",                      json {
+            { "spec",       [&] {
+                std::vector<enum common_speculative_type> drafters;
+                for (const auto t : params.speculative.types) {
+                    if (t != COMMON_SPECULATIVE_TYPE_NONE) drafters.push_back(t);
+                }
+                return drafters.empty() ? std::string("none") : common_speculative_type_name_str(drafters);
+            }() },
+            { "draft_max",  params.speculative.draft.n_max },
+            { "kv_k",       ggml_type_name(params.cache_type_k) },
+            { "kv_v",       ggml_type_name(params.cache_type_v) },
+            { "temp",       params.sampling.temp },
+        } },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "ui_agent",                    params.ui_agent },

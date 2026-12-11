@@ -175,7 +175,24 @@ json server_slot_stats::to_json() const {
             {"misses", moe_misses},
             {"cpu",    moe_now.cpu - moe_begin.cpu},
             {"hit_rate", (double) moe_hits / (double) (moe_hits + moe_misses)},
+            // the experts in the device cache when the request ended, of all the model's routed experts
+            {"resident", moe_now.resident},
+            {"total",    moe_now.total},
         };
+    }
+
+    if (n_depth_rounds > 0) {
+        base["draft_depth"] = {
+            {"min",    draft_depth_min},
+            {"max",    draft_depth_max},
+            {"avg",    (double) draft_depth_sum / (double) n_depth_rounds},
+            {"rounds", n_depth_rounds},
+        };
+        json pos = json::array();
+        for (size_t i = 0; i < draft_pos_tested.size(); ++i) {
+            pos.push_back(json::array({ draft_pos_accepted[i], draft_pos_tested[i] }));   // [accepted, tested]
+        }
+        base["draft_pos"] = pos;
     }
 
     return base;

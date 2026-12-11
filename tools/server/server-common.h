@@ -464,6 +464,35 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // draft depth per verify round (the tokens drafted in it) and per-position acceptance: position i is tested in a round
+    // that drafted past it, and accepted when the round accepted past it.  Reported as timings.draft_depth / draft_pos.
+    uint64_t n_depth_rounds  = 0;
+    uint64_t draft_depth_min = 0;
+    uint64_t draft_depth_max = 0;
+    uint64_t draft_depth_sum = 0;
+    std::vector<uint64_t> draft_pos_tested;
+    std::vector<uint64_t> draft_pos_accepted;
+
+    void record_draft_round(size_t depth, size_t accepted) {
+        if (depth == 0) {
+            return;
+        }
+        draft_depth_min = n_depth_rounds == 0 ? depth : std::min<uint64_t>(draft_depth_min, depth);
+        draft_depth_max = std::max<uint64_t>(draft_depth_max, depth);
+        draft_depth_sum += depth;
+        n_depth_rounds++;
+        if (draft_pos_tested.size() < depth) {
+            draft_pos_tested.resize(depth, 0);
+            draft_pos_accepted.resize(depth, 0);
+        }
+        for (size_t i = 0; i < depth; ++i) {
+            draft_pos_tested[i]++;
+            if (i < accepted) {
+                draft_pos_accepted[i]++;
+            }
+        }
+    }
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;
@@ -472,8 +501,8 @@ struct server_slot_stats {
 
     // MoE expert cache counters (llama_moe_cache_get_stats) at the start and at the latest update of this request
     // the slot's context is shared by all slots, so the delta also counts other slots' lookups made meanwhile
-    llama_moe_cache_stats moe_begin = {0, 0, 0};
-    llama_moe_cache_stats moe_now   = {0, 0, 0};
+    llama_moe_cache_stats moe_begin = {0, 0, 0, 0, 0};
+    llama_moe_cache_stats moe_now   = {0, 0, 0, 0, 0};
 
     // can only move one direction: start -> prompt -> gen
     void update_prompt_start(llama_moe_cache_stats moe) {
