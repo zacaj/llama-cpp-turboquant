@@ -1357,6 +1357,9 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // with a draft, an MoE cache auto-fill waits for the draft's allocations (see below)
+        params_base.moe_cache_defer = has_spec;
+
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();
@@ -1419,6 +1422,12 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+
+                // the MoE cache takes the VRAM left after the draft model and its context, which are allocated now
+                if (!llama_moe_cache_autofill(ctx_tgt)) {
+                    SRV_ERR("%s", "failed to create the MoE cache\n");
+                    return false;
+                }
             }
 
             load_progress_callback(1.0f, &load_progress_spec);

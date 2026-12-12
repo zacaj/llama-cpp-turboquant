@@ -220,6 +220,12 @@ struct llama_context {
     llama_moe_cache_stats moe_cache_get_stats() const;
     void moe_cache_reset();
 
+    // creates the MoE cache (auto-sizing it first if moe_cache_size < 0) and reserves the compute buffers for it
+    void moe_cache_init();
+
+    // sizes a deferred auto-fill cache (moe_cache_defer), see llama_moe_cache_autofill
+    bool moe_cache_autofill();
+
     llama_memory_breakdown memory_breakdown() const;
 
     //

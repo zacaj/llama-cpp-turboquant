@@ -60,6 +60,7 @@ struct llama_cparams {
 
     int64_t moe_cache_size;
     float  moe_cache_cpu_share;
+    bool   moe_cache_defer;
     uint32_t moe_borrow_ub;
     bool   graph_slots;
 

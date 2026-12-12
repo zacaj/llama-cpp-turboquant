@@ -669,6 +669,7 @@ struct common_params {
 
     int64_t moe_cache_size     = 0;    // GPU cache size in bytes; 0 = disabled, >0 = explicit, <0 = auto-fill (abs value = MiB to leave free)
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_cache_defer     = false; // an auto-fill (moe_cache_size < 0) is sized by llama_moe_cache_autofill, after the draft model is loaded
 
     bool   kv_stream           = false; // keep KV in host RAM, stream to GPU
     size_t kv_resident_size    = 0;     // VRAM budget for resident KV pages (bytes)

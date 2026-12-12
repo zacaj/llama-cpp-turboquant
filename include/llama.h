@@ -413,6 +413,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        bool   moe_cache_defer;     // with moe_cache_size < 0, leave the auto-fill to llama_moe_cache_autofill, called once the draft model exists [EXPERIMENTAL]
         uint32_t moe_borrow_ub;     // ubatches of more than this many tokens borrow their device compute buffer from the MoE cache, 0 = off [EXPERIMENTAL]
         bool   graph_slots;         // keep a separate graph and compute buffer per small decode width (1..8), all reserved at init [EXPERIMENTAL]
 
@@ -1762,6 +1763,10 @@ extern "C" {
     LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
     LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
     LLAMA_API void                           llama_perf_sampler_reset(      struct llama_sampler * chain);
+
+    // sizes the MoE cache of a context created with moe_cache_defer, from the free VRAM left by everything loaded so far
+    // (the draft model and its context included); returns false if the cache could not be created
+    LLAMA_API bool llama_moe_cache_autofill(struct llama_context * ctx);
 
     //
     // training
