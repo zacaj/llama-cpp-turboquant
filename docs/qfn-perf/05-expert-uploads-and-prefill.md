@@ -147,6 +147,11 @@ that saturates 4x earlier here. **(Reversed 2026-12-06 for the 4096 step: see be
 
 ### BUILT AND MEASURED 2026-12-06: borrowing works — ub4096 prefill at ub2048's VRAM (`cee858aeb`)
 
+> **Status update (2026-12-07):** the bench config is now `--moe-borrow-ub 512` (not 2048), with cache 10,960 MiB
+> (`cbdd93c94`). Borrowing at 512 gives cold prefill 794–842 t/s and a normal-slot buffer of 995 MiB. The mid-size
+> re-pool bound and the borrow-8 fault fix are in [12](12-moe-cache-misses-and-vram.md). The numbers below are the
+> ub2048 measurements, kept for the record.
+
 The conclusion of the section above was wrong about the cost side: borrowing is not about the
 4096 -> 8192 step, it is about getting `-ub 4096` **without** its +818 MiB. Built as
 `--moe-borrow-ub N` (opt-in): ubatches of more than N tokens run in their own graph slot

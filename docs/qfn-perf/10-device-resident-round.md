@@ -1,5 +1,9 @@
 # 10 — Scoping a device-resident MTP round
 
+> **Re-test (2026-12-06, [doc 12](12-moe-cache-misses-and-vram.md)):** phase A re-applied on the current build is
+> greedy-identical and about −4%. The ≥200 µs gaps the phase plan targeted are CPU-computed expert-cache misses
+> (~229 µs per doorbell), so this stays shelved.
+>
 > **Status (hindsight, 2026-12-02): SHELVED. Phase A was built and is a null result; the premise is
 > refuted.** [Doc 11](11-kernel-dispatch.md) found the MTP gap is per-dispatch dead time inside the
 > graphs (9.5 ms/round), not the phase-boundary idle this doc scopes. The phase table below totals

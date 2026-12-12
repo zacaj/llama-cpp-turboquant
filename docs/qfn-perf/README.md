@@ -79,6 +79,7 @@ With MTP drafting on, the round structure dominates: see [07](07-spec-round-stru
 9. [gsched / host prologue](09-gsched.md) — the gsched executor idea (premise superseded: the decode graph is already 2 splits, the moe-cache already uses a doorbell); what the ~1.7 ms/token of pre-launch host time really is (moe `before_compute`, PLE page faults, synced input uploads); async inputs + resident PLE = +3.5%; Strata `--ple-io` ram vs direct.
 10. [Device-resident MTP round (scoping)](10-device-resident-round.md) — llama's round today (~4.8 ms/round of GPU idle at phase boundaries, 2+n draft decodes with CPU sampling each) vs Strata's round graph + captured steps + mapped outputs; phased plan A–D (device draft chain, fused catch-up, GPU accept, one host wait); expected ~10–14% on MTP.
 - [11 — Kernel dispatch, not host handoffs](11-kernel-dispatch.md) — phase A null result; the draft is at parity with Strata; 9.5 ms/round of GPU dead time from 2721 dispatches per verify
+- [12 — MoE cache misses and VRAM](12-moe-cache-misses-and-vram.md) — **current**: the MTP stalls are CPU-computed expert-cache misses (~229 µs per doorbell); hit rate and slot-0 VRAM are the levers; borrow 512 + re-pool bound landed; Phase A re-tested null; head-to-head 55.8 vs 68.8 t/s
 
 ## Outlook
 

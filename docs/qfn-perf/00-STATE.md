@@ -53,18 +53,59 @@ dependent launch) is unavailable here, and is enabled on CUDA Hopper+.
 
 ## 2. Where the time goes
 
-**Headline, unprofiled, matched settings (2026-12-01), median tok/s, draft acceptance in parens:**
+> **Current (2026-12-09).** MTP head-to-head (2026-12-06, profiled): llama 38.2 ms/round (55.8 t/s) vs Strata 28.5 ms
+> (68.8 t/s), a 9.7 ms gap. See [12](12-moe-cache-misses-and-vram.md).
+>
+> **No-spec head-to-head (2026-12-09, profiled, 150-token decode, code-nt prompt):**
+>
+> | per token (÷150) | llama (41.6 t/s) | Strata (46.0 t/s) | gap |
+> |---|---|---|---|
+> | wall, profiled | 24.8 ms | 22.3 ms | 2.5 ms |
+> | GPU busy (kernel compute) | 15.3 ms | 14.3 ms | 1.0 ms |
+> | GPU idle total | 9.5 ms | 8.0 ms | 1.5 ms |
+> | — gaps 0–10 µs (dispatch) | 7.2 ms | 7.4 ms | −0.2 ms |
+> | — gaps 200–1000 µs (doorbells) | **1.2 ms** | **0.007 ms** | **1.2 ms** |
+> | dispatches | 2,031 | 1,993 | 38 |
+> | hipStreamSynchronize calls | 1,956 | 343 | — |
+>
+> The no-spec gap is: **~1.2 ms doorbell stalls + ~1.0 ms kernel efficiency + ~0.3 ms sync/copy overhead**.
+> Dispatch count is nearly identical (2,031 vs 1,993/tok), so the gap is NOT dispatch count — it's the
+> CPU-miss doorbells (1.2 ms/tok in llama, ~0 in Strata) and kernel quality (7%). Traces in
+> `~/tmp/llama-ab/prof-{llama,strata}-nospec-1209/`.
 
-| engine / mode | p50 (68K) | code | prose |
-|---|---|---|---|
-| llama, no drafting | 40.5 | 44.6 | 46.2 |
-| **Strata, no drafting** | **50.3** | **55.5** | **55.3** |
-| llama, MTP | 68.9 (0.85) | 75.6 (0.78) | 57.0 (0.47) |
-| llama, MTP + `LLAMA_Q8_1_PRODUCER_ROWS=8` | — | 81.0 (0.74) | 58.4 (0.48) |
-| **Strata, MTP** | **95.4** (0.87) | **97.0** (0.66) | **76.9** (0.53) |
+**Headline, unprofiled, matched settings, median tok/s, draft acceptance in parens:**
 
-So the live gap is **~1.2× without drafting and ~1.2–1.3× with MTP**: ~7 ms/round at MTP
-(llama ~31.7 vs Strata ~24.7 ms per ~2.4-token round).
+2026-12-09 (after merge fusion commit `72e4eaa0b`; `cmp-*` runs in `bench/results.jsonl`):
+
+| engine / mode | p50 (68K) | code-nt | prose-nt | result IDs |
+|---|---|---|---|---|
+| llama, no drafting | 38.6 | 45.3 | 48.6 | `20261209T154149`, `…4230`, `…4308` |
+| **Strata, no drafting** | **47.8** | **52.0** | **54.8** | `20261209T154802`, `…4838`, `…4913` |
+| llama, MTP | 59.8 (0.73) | 79.5 (0.75) | 58.0 (0.44) | `20261209T154535`, `…4559`, `…4631` |
+| **Strata, MTP** | **95.0** (0.83) | **96.0** (0.70) | **74.6** (0.48) | `20261209T155128`, `…5147`, `…5213` |
+
+2026-12-06 (`cmp-*` runs):
+
+| engine / mode | p50 (68K) | code-nt | prose-nt | result IDs |
+|---|---|---|---|---|
+| llama, no drafting | 43.4 | 48.3 | 50.5 | `20261206T035019`, `…5058`, `…5135` |
+| **Strata, no drafting** | **54.2** | **56.4** | **56.1** | `20261206T035636`, `…5709`, `…5742` |
+| llama, MTP | 81.3 (0.91) | 80.2 (0.74) | 60.4 (0.46) | `20261206T035407`, `…5430`, `…5501` |
+| **Strata, MTP** | **106.1** (0.72) | **101.9** (0.70) | **76.7** (0.49) | `20261206T035903`, `…5922`, `…5946` |
+| **Strata, DFlash2** | **92.5** (0.82) | **120.4** (0.77) | **75.8** (0.68) | `20261206T040107`, `…0124`, `…0149` |
+
+Earlier 2026-12-01 (`cmp-*` runs):
+
+| engine / mode | p50 (68K) | code-nt | prose-nt | result IDs |
+|---|---|---|---|---|
+| llama, no drafting | 40.5 | 44.6 | 46.2 | `20261130T183535`, `…3617`, `…3657` |
+| **Strata, no drafting** | **50.3** | **55.5** | **55.3** | `20261130T184213`, `…4247`, `…4321` |
+| llama, MTP | 68.9 (0.85) | 75.6 (0.78) | 57.0 (0.47) | `20261130T183941`, `…4007`, `…4040` |
+| **Strata, MTP** | **95.4** (0.87) | **97.0** (0.66) | **76.9** (0.53) | `20261130T184441`, `…4501`, `…4525` |
+
+No-spec gap **~15%** (code 45 vs 52), MTP gap **~1.20–1.29×** (code 80 vs 96, prose 58 vs 75).
+Draft acceptance is similar between engines (code: llama 0.75, Strata 0.70; prose: llama 0.44, Strata 0.48),
+so the MTP gap follows directly from the per-round GPU efficiency gap, not from acceptance differences.
 
 **Kernel counts** — the number that matters:
 
@@ -94,6 +135,7 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | `LLAMA_Q8_1_PRODUCER_ROWS=8` (producer fusion for multi-row verify batches) | 248 → 163 quantizes/verify, −0.29 ms dead; code 75.6 → 81.0 | 11 |
 | GDN_REPLAY port | −480 MiB VRAM, speed-neutral | 08 |
 | **tail-aware checkpoint break** (mid-prompt breaks need a worthwhile batch; fine spacing only in the tail) | chunks **12 → 7**, cold prefill **699.6 → 868.8 t/s (+24.9%)**, with late-edit reuse, append reuse and both latencies unchanged — Pareto-dominant. `LLAMA_CKPT_BREAK_TAIL=0` gives 4 chunks / 1032.6 t/s (**1.485×**) for +3.2 s on a late edit | 05 |
+| borrow 512 + QSA re-pool bound + cache 10,960 (MTP config): −280 MiB VRAM from the bound, +1.75 points of hit rate (90.5 → 92.25%), t/s +4–6% | 12 |
 
 **Tried and did not work** — do not re-propose without new evidence:
 
@@ -113,8 +155,15 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | mmvq MUL_MAT_ID table 4 → 5 tokens | flat | 07 |
 | **Expert upload overlap via a staging slab** (`LLAMA_EXPERT_OVERLAP=1`) | **+1.8%, noise.** Stream separation works, but the slab's D2D hand-off adds **193,003 `copyBuffer` kernels / 1,707 ms** — uploads are fragmented ~69 ranges per tensor by the MoE cache, so every gap becomes a kernel. Kept, default off | 05 |
 | `LLAMA_EXPERT_UPLOAD_ALL` (skip the `ids` readback, upload every expert) | **−6.1%** at N=512 (checkpoints make chunks as small as 47 tokens, which select few experts); **−0.8%, noise** at N=4000. Removing the per-layer drain buys nothing | 05 |
+| **Device-side MTP draft chain, re-tested 2026-12-06** on the cache-misses config (`LLAMA_MTP_CHAIN` + `LLAMA_GRAPH_SLOTS_MTP` + `LLAMA_MTP_GPU_EMBD`) | **−4%, greedy-identical.** The ≥200 µs gaps did not move: they are CPU-miss doorbells, not draft steps. Stash `8f792a3e8` kept | 12 |
+| `--moe-borrow-ub 8` (cache +965 MiB) | faulted in the big slot until `734bd1541`; then neutral (hits +0.5 pts, short-turn prefill −13%, decode ~−3%). Keep 512 | 12 |
+| swaps uploaded after the launch (`LLAMA_MOE_SWAPS_AFTER`) | neutral; reverted | 12 |
+| HIP graph launch chunk size (`GGML_CUDA_GRAPH_CHUNK_SIZE` 512 / 0 / 2048) | no difference on the decode window; launches overlap GPU execution | 12 |
+| **merge+weighted_reduction fusion** (`72e4eaa0b`) | **neutral** (65.35 vs 65.36 t/s). Removes 48 dispatches/round (moe_cache_merge into weighted_reduction) but the kernel time saved is within noise | — |
 
-Three landed, twelve didn't. Each was a different hypothesis, not one relitigated.
+| **managed-memory KV (GGML_CUDA_KV_MANAGED)** | **6.4× slower** (4.4 vs 28 t/s at 2K ctx). hipMallocManaged + coarse-grain: every FA read goes over PCIe at scattered-read bandwidth, not bulk. hipMemPrefetchAsync is 8.4× slower than demand paging (driver page-migration overhead). Explicit double-buffered H2D copy (as in achyudh fork and Strata) is the only viable path | — |
+
+Three landed, fourteen didn't. Each was a different hypothesis, not one relitigated.
 
 **Prefill is not an overlap problem (2026-12-03).** Measured 33,443 ms = 15,956 compute + 10,188
 expert H2D + 7,299 idle, all on one stream. Overlap is worth ~nothing (measured, see 05).
@@ -228,10 +277,14 @@ Against the ~7 ms/round MTP gap:
 
 | lever | value | shared with | notes |
 |---|---|---|---|
+| **MoE cache misses on the CPU** (~229 µs per doorbell, ~3 ms/round of stalls) | the largest single MTP-gap item | MoE block fusion, cache hit rate, mid-size ubatches on the cache path | see 12 |
+| **Overlap the miss uploads with the CPU doorbell work** (an in-graph upload stalls its layer; Strata's PCIe-read experts run beside the CPU work) | **probably small (0-4%)**: Strata's own calibration.py sweep (no spec, 3 short prompts, temp 0) peaks at a PCIe share of ~0.2 (50.0 t/s vs 47.8 all-CPU, 37.7 all-PCIe), but the same sweep on our `code` prompt (600 tokens, temp 0.8, 2026-12-11, 3 rounds) is flat from 0 to 0.55 (53-55 t/s) and only all-PCIe loses (46.2). Strata at share 0 is 54.4 t/s there vs our 42.5, with a 91% vs 85% VRAM hit rate: the engine gap is not the share. Ours (7 P-cores, `code` prompt, no spec, 2026-12-11 sweeps): all-CPU (`ADMIT=0`) 42.5 was best, `ADMIT` 2-8 worst (39-40), all-upload ~40.3 -- no interior optimum | MoE cache misses on the CPU, the cpu-share/admit settings | Measured: `ADMIT=2` uploads ~70 MiB/token in-graph (~2.4 ms at 28.6 GiB/s) and the CPU rows get ~28% slower (95 -> 122 us gate/up per doorbell, likely DRAM contention). Idea: read a rejected miss in place from the pinned expert (cold read, Strata's way) in the MoE MMVQ kernels, or issue the fill on a side stream so only the layers that need it wait. First step: microbench one MoE matmul reading host memory vs VRAM; build only if it streams near 28 GiB/s. Plan and the setting redesign: `docs/moe-cache-settings-plan.md` |
+| **MoE block dispatch** (quantize + gate/up + down + merge/resolve per layer) | ~2.5–3.5 ms/round kernel + dispatch cost | MoE cache | scope on one layer at widths 1 and ~3 first. See 12 |
 | **Composite per-stage kernels** | ~651 kernels/pass, **~2.3 ms/round** | hc 13 models, GDN 12 models | the ceiling for *any* producer-consumer collapsing. See §5 |
 | Fuse the 134 unfused elementwise nodes | **0.47 ms/round** | shexp tail 4 models, GDN `a_softplus*ssm_a` 12 | cheap, upstreamable, uses machinery that already works |
 | Hand-placed 2-stream fork/join | **≤0.83 ms/round**, uncertain | every model on ROCm | never tried. The depth-based bound may understate it under the count model |
 | The >64 µs gaps | ~1.1 ms/token | — | 1,090/window, host-side (MoE resolve, sampling, spec bookkeeping). **Not localized** |
+| **KV streaming** (page KV between host pinned RAM and VRAM pool) | ~+2.4 t/s from cache gain (16K simulation: 93→99% hit, 10960→14051 MiB cache); ~15 ms/step copy overhead for 384 MiB streamed at PCIe 4.0. Net gain depends on overlap quality | any model at long context | achyudh/llama.cpp fork has working impl (page-based, double-buffered, copier thread); Strata uses similar approach. Managed-memory shortcut ruled out (see ledger) |
 | Prefill (3× slower than Strata) | 570 vs 1,690 t/s | any CPU-offloaded MoE | never profiled | 
 | Upstream issue: merged-tensor regression | −4.4% for others | QWEN35, QWEN4EXP | converter emits them as of `2280f0fd1`; costs us nothing |
 
@@ -308,6 +361,22 @@ here is QFN-specific; only PLE (2 files) is narrow.**
    `llama_moe_cache_reset()` after the warmups fixes it for target-only decoding. MTP greedy output
    still differs with/without warmup (some MTP-path state, unlocated; verification is exact, so only
    the verify widths and hence numerics change). Bench args need `--graph-slots` now (appended).
+14. **Profiling llama at `perf_event_paranoid=2`:** hardware events are refused; use `-e cpu-clock:u` with
+   `--call-graph dwarf,16384 --user-callchains` (kernel frames are refused otherwise). Attach to a host PID from the
+   `sonic-f44` toolbox does not work; run the server as perf's child, and give it the host OpenSSL 4 libs
+   (`~/tmp/llama-ab/hostssl`). See `perf-llama.sh`.
+15. **With `xargs -0 -a ARGS llama-server ...`, a flag repeated in the args file overrides the one on the command line**
+   (the file's arguments come last, so the last value wins). Put overrides into the args file; the first attempt at
+   a borrow-512 test with a command-line flag silently ran at 2048.
+16. **Compare hit rates in the same unit and window.** llama's lifetime 86% included warm-up and prefill; the
+   per-request window figure is 90.5%. Strata's DONE line counts routed (token, expert) entries with the same meaning.
+17. **Cache-size returns diminish.** Each +~300 MiB bought +1.5, then +0.3 points. Do not extrapolate a hit-rate gain
+   from one step.
+18. **Test a short follow-up after a long decode in the big slot.** Every benchmark so far sent either big prompts
+   (always the big slot) or fully cached ones (always slot 0). The borrow-8 fault only appeared on a 23-token turn after
+   a 2.3K prefill. Multi-turn is the realistic test for any slot or borrow change.
+19. **A VRAM saving printed for one buffer is not proof it is the buffer you changed.** The re-pool bound reduced VRAM
+   after load by 280 MiB while the logged slot-0 buffer stayed 994.94 MiB. Confirm the buffer before claiming it.
 
 ## 7. Tools
 
@@ -329,6 +398,18 @@ In `tools/`, all model-agnostic:
 | `tandem-ports/bench/draftwidth.sh` | sweep `--spec-draft-n-max` / `-p-min` |
 | `tandem-ports/bench/bench.hip.cpp`, `bench2.hip.cpp` | the synthetic dispatch-cost benchmark |
 
+Llama-side scripts live in `~/tmp/llama-ab/` (outside the repo), added 2026-12-06:
+
+| script | what |
+|---|---|
+| `window-llama.sh TAG ARGS` | one unprofiled 150-token window; prints `WINDOW` and the request `MOE` cache stats |
+| `perf-llama.sh TAG ARGS` | `perf record` of llama-server (CPU samples), via `sonic-f44`; see trap 14 |
+| `vramgrow.sh TAG UB CACHE [args]` | VRAM after load / cold prefill / decode |
+| `crash.sh`, `turns.sh`, `regroup.sh` | borrow-8 fault repro; multi-turn run; edited-request correctness |
+| `prof-strata.sh TAG CFG` | rocprofv3 over Strata; sets `STRATA_PROF_OUT`; the engine process is `strata-host` |
+
+`decode_window.py` prints a `MOE` line with the request's cache stats.
+
 TEMP env-gated diagnostics in the `gsched` worktree: `LLAMA_GRAPH_STRUCT` (+`FUSE` records),
 `LLAMA_UNFUSED_LOG`, `LLAMA_SPEC_TRACE`, `LLAMA_SPEC_PHASES`, `LLAMA_TPROBE`.
 
@@ -345,5 +426,6 @@ TEMP env-gated diagnostics in the `gsched` worktree: `LLAMA_GRAPH_STRUCT` (+`FUS
 | [07 Spec round structure](07-spec-round-structure.md) | **premise refuted by 11** — the MTP gap is dispatch, not host handoffs. Scheduler findings still valid |
 | [08 tandem.cpp comparison](08-tandem-comparison.md) | done; ports 1–4 no gain, GDN_REPLAY landed |
 | [09 gsched / host prologue](09-gsched.md) | **premise superseded**; async inputs + PLE landed |
-| [10 Device-resident MTP round](10-device-resident-round.md) | **shelved** — phase A null, premise refuted by 11 |
+| [10 Device-resident MTP round](10-device-resident-round.md) | **shelved** — phase A null twice (2026-12-02 and 12-06); premise refuted by 11 and 12 |
 | [11 Kernel dispatch](11-kernel-dispatch.md) | the dispatch investigation. Long and contains superseded passes; **this file supersedes its conclusions** |
+| [12 MoE cache misses and VRAM](12-moe-cache-misses-and-vram.md) | **CURRENT** for the MTP gap. CPU-miss doorbells are the stalls; hit rate and slot-0 VRAM are the levers |
