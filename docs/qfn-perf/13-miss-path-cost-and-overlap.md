@@ -257,6 +257,27 @@ of kernel efficiency (llama's `mul_mat_vec_q_moe` against Strata's fused `native
 machinery kernels (`moe_cache_resolve` 6.5 us x 48, the merge, the copy), ~0.1-0.4 ms at the token boundary, and the exposed
 doorbell wait (0.7 vs ~0.4). None is large alone; the cheap items are used up.
 
+## The live wait counter with MTP (2026-12-12, sweep 15)
+
+`code` prompt, 4 servers x 4 samples of 600 tokens, the `draft-mtp` sidecar (`--spec-draft-n-max 4`, Q2_0-expert draft, 
+`--spec-draft-n-ubatch 256`), borrow 31, cache 13,375 MiB, `NO_PLE`; two arms with `--backend-sampling`, two with host sampling:
+
+| arm | decode t/s per sample | hit rate | GPU waiting for CPU (ms/token) | draft accept / depth |
+|---|---|---|---|---|
+| `--backend-sampling` a | 78.6, 87.4, 79.9, 83.5 | 82.7-86.9% | 2.13, 1.22, 1.51, 1.23 | 0.65-0.70, depth ~3.45 |
+| host sampling a | 84.5, 84.9, 80.4, 85.8 | 83.4-86.7% | 1.84, 1.31, 1.50, 1.21 | 0.67-0.75, ~3.5 |
+| host sampling b | 79.3, 89.6, 75.5, 79.2 | 83.5-86.9% | 1.90, 1.20, 1.35, 1.26 | 0.62-0.75, ~3.4 |
+| `--backend-sampling` b | 79.3, 87.4, 81.0, 86.0 | 83.8-86.5% | 1.84, 1.42, 1.25, 1.38 | 0.65-0.72, ~3.4 |
+
+- **Sampling mode makes no difference with MTP** (means 82.9 vs 82.4 t/s, sample spread +-6): the verify window already reads the
+  tokens on the host.
+- **The exposed doorbell wait is large with MTP: 1.2-1.5 ms/token once warm (about 1.33), ~11% of a 12 ms token** (no-spec: 0.7 ms,
+  3.5%). A round is ~3.45 tokens, so **~4.6 ms of the ~41.6 ms round is the GPU waiting for the CPU's miss rows** (1.8-2.1 ms/token
+  in the first sample, which includes the warm-up swaps). The 12-06 trace had 3.6 ms/round of stalls for llama and 0.6 for Strata;
+  with Strata's `wait_flag_ge` spin (1.1 ms/round) that is ~1.7 ms/round for Strata, so **~2.9 ms of the 9.7 ms/round gap** is this.
+- The hit rate here is 82.7-86.9% against Strata's 94.5% in the old table (12.15 GiB cache, `code`-class prompt), with a cache that
+  is now bigger than Strata's. So the lever is the hit rate / what is cached, and the CPU path cost per miss, more than capacity.
+
 ## Open
 
 0. ~~Overlap the swap uploads with the next graph~~ already done (own stream); the profiled gap is mostly the profiler's own overhead. First, an unprofiled measure of the GPU idle time at the token boundary.
@@ -275,6 +296,7 @@ doorbell wait (0.7 vs ~0.4). None is large alone; the cheap items are used up.
 
 ## Log
 
+- 2026-12-12: MTP: exposed doorbell wait 1.33 ms/token (4.6 ms of a 41.6 ms round, 11%); backend sampling no effect; hit rate 83-87% vs Strata's 94.5%.
 - 2026-12-12: refuted: 13 syncs/token (9 are no-ops under 2 us). Strata has no per-token host round trip; llama's one costs ~0.4 ms/token after backend sampling (estimate).
 - 2026-12-12: live GPU-wait counter: 0.69-0.78 ms/token at 50.5 t/s (~3.5% of a token): the cap on what the miss path can cost.
 - 2026-12-12: perf of the main thread: 96% in the HSA busy-wait, <1% llama code; doorbell 126 us each (2.2 rows); 13 syncs per token vs 2.3 in Strata is the suspect for the remaining ~0.4 ms.
