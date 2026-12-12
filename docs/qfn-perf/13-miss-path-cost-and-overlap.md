@@ -72,19 +72,40 @@ Reading it:
 - **Per doorbell**: quantize the input row(s), then three pooled phases, each ending in a barrier: gate+up (`n_cpu * 20` tasks of
   32 rows, gate and up rows dotted in turn), activation (`n_cpu` tasks, scalar `expf` over 640 values and a requantize), down
   (`n_cpu * 20` tasks of 128 rows). With ~4.5 experts that is ~90 tasks per phase for 7 threads (~13 each).
-- **One `vec_dot` call per weight row** (`nrc = 1`, through a function pointer), so a call reads a short row: ~160 B (Q2_0 gate/up),
-  ~360 B (IQ4_NL down), ~725 B (IQ4_NL gate/up). At the measured ~34 GB/s that is 5-20 ns per call, 20-80 cycles: the per-call
-  overhead (indirect call, the horizontal sum, the scalar store, fp16 scale conversions) is a large share of it. The kernel is
-  probably **latency / instruction bound, not bandwidth bound**, which would explain 47% of the plain-read ceiling. Not measured.
+- **One `vec_dot` call per weight row** (`nrc = 1`, through a function pointer), reading short rows (180-1440 B).
+  *First hypothesis: the per-call overhead dominates, so the kernel runs far below the DRAM ceiling. **Refuted by the
+  microbenchmark below**: the dot calls alone reach 48-56 GB/s on 7 threads.*
 - The barriers (CAS epoch publish, spinning helpers, 2 ms spin after a run) are cheap in themselves, but each phase waits for its
   slowest task; with 13 tasks per thread and a 90-task phase one extra task is ~8%.
+
+## The dot kernels alone (2026-12-11, `tools/vecdot-bench.cpp`)
+
+The same `vec_dot` function pointers the doorbell calls, on random-quantized rows of the real shapes, 512 MiB per thread so every
+call reads DRAM, threads pinned to CPUs 1-7, 1.5 s per row, `-O2 -mavx2` against `build-rocm` ggml-cpu:
+
+| type, row | row bytes | 1 thread | 7 threads (per thread) | 7 threads total |
+|---|---|---|---|---|
+| Q2_0 gate/up, n=2560 | 720 | 104.7 ns/row, 6.9 GB/s | 100.6 ns | **50.1 GB/s** |
+| IQ4_NL gate/up, n=2560 | 1440 | 136.4 ns, 10.6 GB/s | 180.1 ns | **56.0 GB/s** |
+| Q2_0 down, n=640 | 180 | 28.0 ns, 6.4 GB/s | 26.0 ns | **48.4 GB/s** |
+| IQ4_NL down, n=640 | 360 | 34.5 ns, 10.4 GB/s | 45.5 ns | **55.3 GB/s** |
+
+- **IQ4_NL is nearly bandwidth bound** at 7 threads (56 of 72 GB/s; per thread it slows from 136 to 180 ns as the threads
+  contend). **Q2_0 is compute bound**: 100 ns per row at 7 threads is the same as at one thread, 50 GB/s with room to the
+  ceiling. At 5.5 GHz, 105 ns is ~575 cycles for 40 blocks, ~14 cycles per 64-weight block.
+- Predicted doorbell time from these rates for 4.5 experts and 7 threads (5,760 gate/up rows, 11,520 down rows):
+  gate/up 82 us (all Q2_0) to 148 us (all IQ4_NL), down 43-74 us. The measured 143.6 and 73.6 us are therefore **not far from
+  the IQ4_NL layers' kernel time**; for the Q2_0 layers the measured time is ~30-35% above the kernel time. (Which layers
+  ring most is not known: a layer-weighted figure needs the per-type doorbell counts, open item 4.)
+- So, corrected: the kernels run at **70-78% of the DRAM ceiling**, and the 34 GB/s I derived for the whole doorbell mixes
+  both types and the per-phase overhead. The remaining levers are (a) the Q2_0 dot (compute bound, up to ~+40% before it hits
+  the ceiling) and (b) the overhead around the dots, roughly 30% of a Q2_0 doorbell (barriers, imbalance, wake-up, quantize).
 
 ## Open
 
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
-2. **Microbenchmark the same `vec_dot` calls** (Q2_0 and IQ4_NL, gate/up 2560-element rows and down 640-element rows, real
-   expert sizes, 1 and 7 threads, cold from a 3 GiB region so it reads DRAM): ns per row and GB/s, against the 72 GB/s ceiling.
-   Then try a multi-row variant (4 rows per call sharing the input loads, one reduction per call) and see what it reaches.
+2. ~~Microbenchmark the same `vec_dot` calls~~ done, see above. Next: a faster Q2_0 dot (it is compute bound), e.g. unpack
+   to int8 with fewer instructions per 64 weights or 2-4 rows per call; check against the scalar reference for exactness.
 3. **Time one doorbell with no GPU work running**, for 1, 4 and 7 threads and 1-8 experts, to separate the wake-up and
    sync latency from the kernel time and to measure the true per-byte rate (a microbenchmark of the same kernels).
 4. **Split by quant type**: what share of the bytes are IQ3_XXS, IQ4_NL, Q6_K etc., and the GB/s of each.
@@ -94,4 +115,6 @@ Reading it:
 
 ## Log
 
+- 2026-12-11: vec_dot microbenchmark: kernels alone 48-56 GB/s on 7 threads (70-78% of the ceiling); Q2_0 compute bound, IQ4_NL
+  nearly bandwidth bound; the doorbell's measured time is ~30% over kernel time for Q2_0. First hypothesis (per-call overhead) refuted.
 - 2026-12-11: bandwidth test above. DRAM ceiling 72 GB/s, shared by CPU reads and uploads; doorbell kernels at ~47% of it.
