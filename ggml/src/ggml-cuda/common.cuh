@@ -1527,6 +1527,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // the graph node being computed, so that the pool can say which op caused a growth (debug logging only)
+    const struct ggml_tensor * pool_node = nullptr;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)

@@ -193,6 +193,15 @@ static bool ggml_cuda_p2p_enabled() {
     return enabled;
 }
 
+// GGML_CUDA_POOL_LOG=1: the legacy pool logs each growth and each rise of its live floor with the graph node that caused it. Off
+// until the server has finished loading (ggml_backend_cuda_pool_log_enable, from the reg's proc address), so it shows the
+// growth of the running server and not the warm-up.
+static std::atomic<bool> g_pool_log_on{false};
+
+static void ggml_backend_cuda_pool_log_enable() {
+    g_pool_log_on.store(ggml_cuda_env_flag("GGML_CUDA_POOL_LOG"), std::memory_order_relaxed);
+}
+
 bool ggml_cuda_pool_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_POOL_DEBUG");
     return enabled;
@@ -546,17 +555,43 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t size = 0;
     };
 
-    ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
-    size_t pool_size = 0;
+    int stream_no;
 
-    ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
+    ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
+    size_t pool_size = 0;   // bytes cudaMalloc'd and still held (live + cached)
+    size_t live_size = 0;   // bytes handed out and not yet freed: the floor the pool must hold at this moment
+    size_t peak_live = 0;   // high-water mark of live_size: the floor that the pool has needed so far
+
+    // pools are numbered in creation order, so that the logs can tell apart the pools of the target and the draft contexts
+    int id;
+    static int next_id;
+
+    ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device, int stream_no) :
         ctx(ctx),
-        device(device) {
+        device(device),
+        stream_no(stream_no),
+        id(next_id++) {
     }
 
     ~ggml_cuda_pool_leg() {
+        if (g_pool_log_on.load(std::memory_order_relaxed)) {
+            GGML_LOG_INFO(GGML_CUDA_NAME " pool#%d[%d:%d]: destroyed, live floor peak %.2f MiB, cached %.2f MiB\n",
+                          id, device, stream_no, peak_live/1024.0/1024.0, pool_size/1024.0/1024.0);
+        }
         clear_pool();
         GGML_ASSERT(pool_size == 0);
+    }
+
+    // the op being computed when this pool grows, so that each growth can be attributed to a graph node
+    void log_growth(const char * what, size_t request, size_t grew) const {
+        if (!g_pool_log_on.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const ggml_tensor * node = ctx.pool_node;
+        GGML_LOG_INFO(GGML_CUDA_NAME " pool#%d[%d:%d]: %s: request %.2f MiB, cudaMalloc +%.2f MiB, op %s '%s' (%s), live %.2f MiB, cached %.2f MiB\n",
+                      id, device, stream_no, what, request/1024.0/1024.0, grew/1024.0/1024.0,
+                      node ? ggml_op_name(node->op) : "-", node ? node->name : "-", node ? ggml_type_name(node->type) : "-",
+                      live_size/1024.0/1024.0, pool_size/1024.0/1024.0);
     }
 
     void clear_pool() {
@@ -587,6 +622,17 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
+        void * ptr = alloc_cached(size, actual_size);
+        live_size += *actual_size;
+        if (live_size > peak_live) {
+            peak_live = live_size;
+            log_growth("live floor rose", *actual_size, 0);
+        }
+        return ptr;
+    }
+
+    // returns a cached buffer that fits, or cudaMallocs a new one; does not track the live size
+    void * alloc_cached(size_t size, size_t * actual_size) {
 #ifdef DEBUG_CUDA_MALLOC
         int nnz = 0;
         size_t max_size = 0;
@@ -632,8 +678,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             const size_t cached_bytes = pool_size;
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
-                           device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
+            GGML_LOG_INFO(GGML_CUDA_NAME " pool#%d[%d:%d]: cudaMalloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying (op %s '%s')\n",
+                          id, device, stream_no, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0,
+                          ctx.pool_node ? ggml_op_name(ctx.pool_node->op) : "-", ctx.pool_node ? ctx.pool_node->name : "-");
             CUDA_CHECK(cudaDeviceSynchronize());
             clear_pool();
             invalidate_cuda_graphs();
@@ -645,6 +692,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        log_growth("cudaMalloc", size, look_ahead_size);
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -653,6 +701,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     void free(void * ptr, size_t size) override {
+        GGML_ASSERT(live_size >= size);
+        live_size -= size;
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer& b = buffer_pool[i];
             if (b.ptr == nullptr) {
@@ -668,6 +718,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         invalidate_cuda_graphs();
     }
 };
+
+int ggml_cuda_pool_leg::next_id = 0;
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
@@ -863,7 +915,7 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
 
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context & ctx,
                                                                                int                         device,
-                                                                               [[maybe_unused]] int        stream_no) {
+                                                                               int                         stream_no) {
     if (ggml_cuda_pool_debug_enabled()) {
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
     }
@@ -872,7 +924,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
     }
 #endif // defined(GGML_USE_VMM)
-    return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
+    return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device, stream_no));
 }
 
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -3575,6 +3627,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                cuda_ctx->pool_node = node;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -5000,6 +5053,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_pool_log_enable") == 0) {
+        return (void *)ggml_backend_cuda_pool_log_enable;
+    }
     if (strcmp(name, "ggml_cuda_tqp_encode") == 0) {
         return (void *)ggml_cuda_tqp_encode;
     }

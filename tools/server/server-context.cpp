@@ -21,6 +21,17 @@
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "ggml-backend.h"
 
+// GGML_CUDA_POOL_LOG=1 starts the CUDA/HIP pool's growth log only now, after the load and the warm-up
+static void enable_cuda_pool_log() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_get(i));
+        if (auto * fn = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_log_enable")) {
+            fn();
+            return;
+        }
+    }
+}
+
 // logs the free device memory of every GPU, to find where memory goes between two points of the load (see load_model)
 static void log_gpu_free(const char * tag) {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -1745,6 +1756,7 @@ private:
             log_gpu_free("before server init");
             const bool ok = init();
             log_gpu_free("after server init");
+            enable_cuda_pool_log();
             return ok;
         }
 
