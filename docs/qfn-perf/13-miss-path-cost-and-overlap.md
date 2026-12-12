@@ -168,9 +168,35 @@ internal reserve), 6 samples per server, 3 servers per arm, interleaved. Hit rat
 - `NO_PLE=1` and the 14.4 GiB cache (hit rate 91.7%) were in these runs and not in the 42.5 t/s baseline, so 42.5 -> 48.4 mixes
   those two with the sampling and budget changes; they were not isolated.
 
+## perf of the main thread (2026-12-12)
+
+`perf record -e cpu-clock:u -F 2999 --call-graph dwarf` of the server over ~2.5 s of a 150-token decode (the config of sweep 13,
+`--backend-sampling`; `decode_window.py`'s temperature-0 story prompt: 52.8 t/s, hit rate 97.8%, so an easy prompt for the cache),
+43,019 samples. Method: perf in the Fedora distrobox (`dnf install perf` there), the server started by perf with the **host's**
+loader and libs (`/run/host/usr/lib64/ld-linux-x86-64.so.2 --library-path ...`, the toolbox glibc is too old) and the model
+by its resolved `/var/mnt/...` path (`/mnt` differs in the toolbox). Attaching to a running server fails (`dummy:u` EACCES);
+script: `~/tmp/llama-ab/perf-llama4.sh`.
+
+| thread | share of samples | what it does |
+|---|---|---|
+| main (the server loop and the decode) | 16.0% (~2.3 s of the 2.5 s: always running) | **15.4% in `rocr::core::BusyWaitSignal::WaitRelaxed`** (spinning for the GPU); everything in llama, ggml and the sampler together is under 0.7% |
+| doorbell leader | 17.3% | 12.7% in its spin loop (`init_cpu_misses` lambda), ~1.5% in `vec_dot` |
+| 6 pool helpers | 10.6% each | ~4.9% in the helper spin loop, ~2.8% unresolved (the `pause` loop), ~1.4% in `vec_dot` |
+| HSA async-events thread | 3.1% | |
+
+- **The main thread has no host work to speak of**: it is 96% in the GPU wait. So the gap between the logits readback and the
+  next input upload is not CPU work on the main thread (the sampler included, now on the GPU). It is wait: latency of the
+  synchronize / signal round trips and anything the GPU does or does not have queued.
+- The doorbell workers mostly spin: `vec_dot` and quantize are 8.6% of all samples, ~1.2 s of CPU in 14.3 CPU-s. Server log
+  (whole run, warm-up and two requests): 4,326 doorbells, 9,446 rows (2.2 per doorbell), **126 us per doorbell** (quantize 3.7,
+  gate/up 84.7, act 1.8, down 36.2).
+- From the rocprof traces of 2026-12-09: **1,956 `hipStreamSynchronize` per 150 tokens for llama (13 per token) against 343 for
+  Strata (2.3 per token)**. At ~30 us of wake-up and resubmit latency each, that is ~0.4 ms per token, the size of the host gap
+  that is left. Where the 13 syncs come from is not known yet.
+
 ## Open
 
-0. **First: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
+0. **First: where do llama's 13 `hipStreamSynchronize` per token come from (Strata: 2.3)?** The API trace of one token will show each one's neighbours and spacing. (The question "what does the host do" is answered: nothing, it waits; see the perf section.) Original text:  what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
    main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
    248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
@@ -185,6 +211,7 @@ internal reserve), 6 samples per server, 3 servers per arm, interleaved. Hit rat
 
 ## Log
 
+- 2026-12-12: perf of the main thread: 96% in the HSA busy-wait, <1% llama code; doorbell 126 us each (2.2 rows); 13 syncs per token vs 2.3 in Strata is the suspect for the remaining ~0.4 ms.
 - 2026-12-12: `--backend-sampling` +1.1 t/s (0.45 ms/token), reasoning budget disables it silently; hit rate 91.7% = Strata's; decode 49.4 vs 54.4.
 - 2026-12-11: Strata check. The >= 200 us GPU gaps attributed to doorbells are per-token D2H->H2D host round trips (150 per 150 tokens,
   0.83 ms each) and D2H->D2H (109, 0.44 ms/token); Strata has none. The CPU miss path is not the 1.2 ms/token item.
