@@ -664,14 +664,9 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 
     fattn_vec_case_t vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type);
     if (vec_case == nullptr) {
-        static bool warned = false;
-        if (!warned) {
-            GGML_LOG_WARN("%s: no FlashAttention vector kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
-                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
-                __func__, ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
-            warned = true;
-        }
-        vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], GGML_TYPE_F16, GGML_TYPE_F16);
+        GGML_ABORT("flash attention: KV cache pair K=%s V=%s is not compiled (no FlashAttention vector kernel); "
+            "change -ctk/-ctv, or add \"%s-%s\" to GGML_CUDA_FA_QUANTS and rebuild",
+            ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
     }
     GGML_ASSERT(vec_case != nullptr);
     vec_case(ctx, dst);
