@@ -116,8 +116,42 @@ same unpack as ggml's kernel, `-march=native` (AVX-VNNI). Exact to 2.3e-5 relati
 cheaper unpack (a pshufb layout, or a repacked on-host layout the doorbell reads), which is a bigger job with a bounded payoff:
 even reaching the DRAM ceiling takes a Q2_0 row from ~105 to ~70 ns, about 10% of a doorbell's gate/up time.
 
+## Strata check (2026-12-11): the "doorbell stalls" are not doorbells
+
+Read the saved no-spec traces (`~/tmp/llama-ab/prof-{llama,strata}-nospec-1209`, 150-token window) to see how Strata hides the CPU
+work, and found the premise needs correcting.
+
+**Strata** uses the same design: all experts pinned in RAM, the CPU computes the misses in place at the same time as the GPU
+works on the cached ones (own AVX kernels, ggml's for i-quants; `HOW_IT_WORKS.md`). One MoE layer in the trace: `doorbell_publish`
+-> shared expert and routed work -> `native_gu_fused` / `native_down` on the resident experts -> `wait_flag_ge` (1.4-1.7 us when
+the CPU is done) -> `add_hits`; about 160 us from publish to the end of the layer. Over the window `wait_flag_ge` totals 66 ms
+(0.44 ms per token, 3 us average) and `doorbell_publish` 28 ms (0.19 ms per token).
+
+**llama**: the same layer shape (`moe_cache_resolve` -> shared expert -> cached experts -> `moe_weighted_reduction_merge`, which
+spins for the doorbell: 90 us in the sample layer, 0.53 ms per token over the window).
+
+**The big gaps are somewhere else.** `gapwhere.py` on the llama trace (GPU idle >= 200 us, between which pair of events):
+
+| gap, llama no-spec | count (150 tokens) | total | per token |
+|---|---|---|---|
+| device-to-host copy -> host-to-device copy | 150 (one per token) | 124.7 ms | **0.83 ms** |
+| device-to-host copy -> device-to-host copy | 109 | 66.1 ms | 0.44 ms |
+| all others | 5 | 1.8 ms | - |
+
+Strata has no gap of 200 us or more except three one-offs (1.1 ms in total). So the **1.2-1.3 ms per token that 00-STATE and 12
+call "doorbell stalls" is a per-token host round trip**: the logits come back (D2H), the host does something, and the next input
+goes up (H2D). One sampled gap (1.8 ms) has no HIP call for ~1.2 ms in the middle: that is pure host work between two stream
+syncs (sampling, the server's slot and response handling), not a doorbell. Doorbells happen ~35 times per token; there are only
+~1.7 such gaps per token. The old reading ("4-5 gaps per round, each matching the 229 us doorbell cost") matched in magnitude only.
+Not yet checked: that the MTP round's 4-5 gaps are the same thing (they are likely the D2H->H2D of each round's verify).
+
+Per token the llama-Strata wall gap is 2.5 ms (24.8 vs 22.3); this host gap is about half of it.
+
 ## Open
 
+0. **NEW, first: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token. perf the server's
+   main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
+   248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
 2. ~~Microbenchmark the same `vec_dot` calls~~ done. ~~4-row Q2_0 dot~~ tried, no gain. A cheaper unpack (or a repacked layout)
    is the only kernel route left; low value (<= ~10% of a doorbell's gate/up time) until the overhead is understood.
@@ -130,6 +164,8 @@ even reaching the DRAM ceiling takes a Q2_0 row from ~105 to ~70 ns, about 10% o
 
 ## Log
 
+- 2026-12-11: Strata check. The >= 200 us GPU gaps attributed to doorbells are per-token D2H->H2D host round trips (150 per 150 tokens,
+  0.83 ms each) and D2H->D2H (109, 0.44 ms/token); Strata has none. The CPU miss path is not the 1.2 ms/token item.
 - 2026-12-11: 4-row Q2_0 dot with shared sum(y): -6% on 1 thread, +70% slower on 7. Dropped.
 - 2026-12-11: vec_dot microbenchmark: kernels alone 48-56 GB/s on 7 threads (70-78% of the ceiling); Q2_0 compute bound, IQ4_NL
   nearly bandwidth bound; the doorbell's measured time is ~30% over kernel time for Q2_0. First hypothesis (per-call overhead) refuted.
