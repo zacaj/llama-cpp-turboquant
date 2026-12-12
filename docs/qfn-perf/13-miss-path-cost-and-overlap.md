@@ -209,9 +209,28 @@ script: `~/tmp/llama-ab/perf-llama4.sh`.
   copy each, the first graph launch), not CPU work: perf shows <0.7% of the main thread's samples outside the HSA wait, ~0.1 ms
   per token. Not measured directly; a rocprof of the current config would show the D2H->H2D gap that is left.
 
+## The token-boundary gaps with `--backend-sampling` (rocprof, 2026-12-12)
+
+Same 150-token window and `gapwhere.py` (GPU idle >= 200 us, by the pair of events around it), current config (`--backend-sampling`,
+`NO_PLE`, cache 14.4 GiB; 43.5 t/s under the profiler, which slows copies and API calls, so only the comparison with the
+CPU-sampling trace of 12-09 is meaningful):
+
+| gap | 12-09, CPU sampling | now |
+|---|---|---|
+| token's compute -> H2D of the next input | 150, 124.7 ms (0.83 ms/token), after a D2H | 149, 72.8 ms (0.49 ms/token), after `__amd_rocclr_copyBuffer` (a device copy) |
+| D2H -> D2H | 109, 66.1 ms (0.44 ms/token) | 72, 50.3 ms (0.34 ms/token) |
+| other | 1.2 ms | 18 ms (0.12 ms/token): two long ones, 12.4 ms in 2 |
+| **total** | **192 ms, 1.27 ms/token** | **141 ms, 0.94 ms/token** |
+
+Backend sampling took 0.33 ms/token off the profiled gaps (the unprofiled A/B measured 0.45). What is left is ~0.9 ms/token of GPU
+idle at the token boundary that is not CPU work on the main thread (perf: it waits). Strata has none (no gap >= 200 us). The
+sampled token still goes back to the host, which uploads the next input (the H2D after the device copy) before the next graph can
+start. The lever is **feeding the sampled token back to the next graph on the device**, so there is no per-token readback and
+upload; the profiler's inflation means the true unprofiled cost is smaller (~0.4 ms/token estimated above).
+
 ## Open
 
-0. **First: how much of the token-boundary round trip is left with `--backend-sampling`?** Re-take the rocprof trace of the current config and read the D2H->H2D gap (it was 0.83 ms/token). If ~0.4 ms remains, the lever is feeding the sampled token back on the device (no host round trip per token, as Strata does) instead of reading it back and uploading it. (Done: what the host does, see the perf section: nothing, it waits; and the 13-syncs idea, refuted just above.) Original text: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
+0. **First: feed the sampled token back on the device.** (Measured: 0.94 ms/token of gaps left in the profiled run, see above.) The lever is feeding the sampled token back on the device (no host round trip per token, as Strata does) instead of reading it back and uploading it. (Done: what the host does, see the perf section: nothing, it waits; and the 13-syncs idea, refuted just above.) Original text: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
    main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
    248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
