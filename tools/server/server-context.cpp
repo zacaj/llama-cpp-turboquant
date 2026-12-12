@@ -19,6 +19,21 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "ggml-backend.h"
+
+// logs the free device memory of every GPU, to find where memory goes between two points of the load (see load_model)
+static void log_gpu_free(const char * tag) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        SRV_INF("GPU free memory %s: %s %.2f MiB free of %.2f MiB\n", tag, ggml_backend_dev_name(dev),
+                free/1024.0/1024.0, total/1024.0/1024.0);
+    }
+}
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1357,8 +1372,8 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        // with a draft, an MoE cache auto-fill waits for the draft's allocations (see below)
-        params_base.moe_cache_defer = has_spec;
+        // an MoE cache auto-fill (--moe-cache-mib -N) is sized after the target warmup and the draft model, see below
+        params_base.moe_cache_defer = true;
 
         llama_init = common_init_from_params(params_base);
 
@@ -1422,16 +1437,23 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
-
-                // the MoE cache takes the VRAM left after the draft model and its context, which are allocated now
-                if (!llama_moe_cache_autofill(ctx_tgt)) {
-                    SRV_ERR("%s", "failed to create the MoE cache\n");
-                    return false;
-                }
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
         }
+
+        // the MoE cache takes the VRAM left after the target warmup (run in common_init_from_params) and the draft model
+        // with its context, which are all allocated by now
+        try {
+            if (!llama_moe_cache_autofill(ctx_tgt)) {
+                SRV_ERR("%s", "failed to create the MoE cache\n");
+                return false;
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to create the MoE cache: %s\n", e.what());
+            return false;
+        }
+        log_gpu_free("after MoE cache sizing");
 
         if (has_mmproj) {
             if (!is_resume) {
@@ -1720,7 +1742,10 @@ private:
         params = params_base;
 
         if (!is_resume) {
-            return init();
+            log_gpu_free("before server init");
+            const bool ok = init();
+            log_gpu_free("after server init");
+            return ok;
         }
 
         if (callback_state) {
