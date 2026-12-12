@@ -414,6 +414,8 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         bool   moe_cache_defer;     // with moe_cache_size < 0, leave the auto-fill to llama_moe_cache_autofill, called once the draft model exists [EXPERIMENTAL]
+        size_t moe_cache_reserve;   // with moe_cache_size < 0, bytes to keep free on each GPU for the system, besides abs(moe_cache_size) [EXPERIMENTAL]
+        size_t moe_cache_internal_reserve; // with moe_cache_size < 0, bytes to keep free on each GPU for llama's own use (device pool, graph instances) [EXPERIMENTAL]
         uint32_t moe_borrow_ub;     // ubatches of more than this many tokens borrow their device compute buffer from the MoE cache, 0 = off [EXPERIMENTAL]
         bool   graph_slots;         // keep a separate graph and compute buffer per small decode width (1..8), all reserved at init [EXPERIMENTAL]
 

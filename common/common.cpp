@@ -1806,6 +1806,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_defer     = params.moe_cache_defer;
+    // the MoE cache auto-fill keeps this much free on each GPU (the same reserve as --fit-target, the first device's value)
+    cparams.moe_cache_reserve   = params.fit_params_target[0];
+    cparams.moe_cache_internal_reserve = params.moe_cache_internal_reserve;
     cparams.moe_borrow_ub       = (uint32_t) params.moe_borrow_ub;
     cparams.graph_slots         = params.graph_slots;
     cparams.kv_stream           = params.kv_stream;

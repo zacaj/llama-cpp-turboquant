@@ -2852,6 +2852,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--internal-reserve-mib"}, "N",
+        string_format("VRAM in MiB kept free per GPU for llama's own use (device pool, graph instances) when the MoE cache is auto-sized (--moe-cache-mib -N), "
+            "on top of N and --fit-target, which is for the system (default: %zu)", params.moe_cache_internal_reserve/(1024*1024)),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_internal_reserve = (size_t) value * 1024 * 1024;
+        }
+    ).set_env("LLAMA_ARG_INTERNAL_RESERVE_MIB"));
+    add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {
@@ -3020,7 +3031,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_FIT_PARAMS}).set_env("LLAMA_ARG_FIT_ESTIMATE"));
     add_opt(common_arg(
         { "-fitt", "--fit-target" }, "MiB0,MiB1,MiB2,...",
-        string_format("target margin per device for --fit, comma-separated list of values, "
+        string_format("VRAM kept free per device for the system (other processes, display), for --fit and for the MoE cache auto-fill (--moe-cache-mib -N), comma-separated list of values, "
             "single value is broadcast across all devices, default: %zu", params.fit_params_target[0]/(1024*1024)),
         [](common_params & params, const std::string & value) {
             std::string arg_next = value;

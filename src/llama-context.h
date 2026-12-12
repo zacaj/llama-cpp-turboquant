@@ -489,6 +489,9 @@ private:
     std::array<graph_slot, GSLOT_BIG + 1> gslots;
     int gslot_cur = 0;
     uint32_t borrow_ub = 0;
+    // auto-fill with borrowing: slot 0 is reserved for min(n_ubatch, moe_borrow_ub) tokens before the cache exists, so the cache is
+    // sized from the buffers it will leave resident (the big slot is reserved after the cache, borrowing from it)
+    bool borrow_probe = false;
     std::vector<ggml_backend_buffer_type_t> backend_buft_big;
 
     llm_graph_result * gf_res_prev_active = nullptr;

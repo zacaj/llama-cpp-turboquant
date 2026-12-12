@@ -366,6 +366,8 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_defer     = params.moe_cache_defer;
+    cparams.moe_cache_reserve   = params.moe_cache_reserve;
+    cparams.moe_cache_internal_reserve = params.moe_cache_internal_reserve;
     cparams.moe_borrow_ub       = params.moe_borrow_ub;
     cparams.graph_slots         = params.graph_slots;
     cparams.kv_stream           = params.kv_stream;
@@ -610,6 +612,9 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        borrow_probe = cparams.moe_cache_size < 0 && cparams.moe_borrow_ub > 0 && cparams.moe_borrow_ub < cparams.n_ubatch &&
+                !model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+
         if (cparams.moe_cache_defer && cparams.moe_cache_size < 0) {
             // sized later by llama_moe_cache_autofill, once the caller has loaded the draft model
             sched_reserve();
@@ -636,9 +641,28 @@ llama_context::llama_context(
 }
 
 void llama_context::moe_cache_init() {
+    // slot 0's scheduler is dropped (its compute buffers freed) so that the next sched_reserve() sizes it afresh: a reserve
+    // never shrinks a buffer, and the warm-up between the first reserve and a deferred auto-fill has grown it
+    auto drop_slot0 = [this]() {
+        if (sched) {
+            synchronize();
+            gf_res_prev_active = nullptr;
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            sched.reset();
+        }
+    };
+
     // auto-fill: reserve compute first, then give the rest to the MoE cache
     if (cparams.moe_cache_size < 0) {
-        sched_reserve();
+        if (borrow_probe) {
+            // measure the free VRAM with slot 0 at the size it keeps once the cache borrows: the first reserve was for
+            // n_ubatch tokens (without --moe-borrow-ub known), and the warm-up may have grown it further
+            drop_slot0();
+            sched_need_reserve = true;
+        }
+        sched_reserve(); // with borrow_probe, slot 0 only: the big slot is reserved after the cache, borrowing from it
 
         // query free VRAM on GPU devices after compute buffers are allocated
         const int64_t margin_bytes = (-cparams.moe_cache_size); // already in bytes (N * 1024 * 1024 from arg parser)
@@ -653,15 +677,26 @@ void llama_context::moe_cache_init() {
         }
 
         // reserve space for doorbells, graph instances, BLAS workspace, etc.
-        const int64_t internal_margin = 256LL * 1024 * 1024;
-        const int64_t total_margin = margin_bytes + internal_margin;
+        // kept free on each GPU: the system's part (--fit-target: display, other processes) and llama's own (--internal-reserve-mib:
+        // the device pool, which grows on the first requests after this sizing, and graph instances). Measured on Heretic Q5_K_M
+        // with a draft: 256 MiB ran out (the pool flushed and retried on every allocation, 12 t/s); ~0.5 GiB stayed free at 1 GiB
+        int64_t n_gpus = 0;
+        for (auto & backend : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                n_gpus++;
+            }
+        }
+        const int64_t reserve_total = (int64_t) (cparams.moe_cache_reserve + cparams.moe_cache_internal_reserve) * n_gpus;
+        const int64_t total_margin = margin_bytes + reserve_total;
         const int64_t cache_bytes = free_total - total_margin;
         if (cache_bytes <= 0) {
             throw std::runtime_error(format("--moe-cache-mib %d: not enough free VRAM (%" PRId64 " MiB free, %" PRId64 " MiB reserved)",
                 (int)(cparams.moe_cache_size / (1024*1024)), free_total / (1024*1024), total_margin / (1024*1024)));
         }
-        LLAMA_LOG_INFO("%s: auto-sizing MoE cache: %" PRId64 " MiB free, %" PRId64 " MiB margin (%" PRId64 " user + %" PRId64 " internal), cache = %" PRId64 " MiB\n",
-            __func__, free_total / (1024*1024), total_margin / (1024*1024), margin_bytes / (1024*1024), internal_margin / (1024*1024), cache_bytes / (1024*1024));
+        LLAMA_LOG_INFO("%s: auto-sizing MoE cache: %" PRId64 " MiB free, %" PRId64 " MiB margin (%" PRId64 " user + %" PRId64 " system + %" PRId64 " internal, per GPU x %" PRId64 "), cache = %" PRId64 " MiB\n",
+            __func__, free_total / (1024*1024), total_margin / (1024*1024), margin_bytes / (1024*1024),
+            (int64_t) cparams.moe_cache_reserve / (1024*1024), (int64_t) cparams.moe_cache_internal_reserve / (1024*1024),
+            n_gpus, cache_bytes / (1024*1024));
         cparams.moe_cache_size = cache_bytes;
     }
 
@@ -682,19 +717,14 @@ void llama_context::moe_cache_init() {
             }
             if (any) {
                 borrow_ub = bub;
-                // the auto-fill path reserved slot 0 for n_ubatch tokens before the cache existed; a reserve never shrinks
-                // a scheduler's buffers, so drop it and let sched_reserve() rebuild it for min(n_ubatch, borrow_ub) tokens
-                if (sched) {
-                    synchronize();
-                    gf_res_prev_active = nullptr;
-                    for (auto & r : gf_res_prev) {
-                        r->reset();
-                    }
-                    sched.reset();
-                }
+                borrow_probe = false;
+                // slot 0 was reserved (and may have run, warm-up) before the cache existed: rebuild its scheduler, so the
+                // re-reserve below sizes it for the graphs with the cache
+                drop_slot0();
                 LLAMA_LOG_INFO("%s: ubatches of more than %u tokens borrow their compute buffer from the MoE cache\n", __func__, borrow_ub);
             } else {
                 LLAMA_LOG_WARN("%s: --moe-borrow-ub: no MoE cache device to borrow from\n", __func__);
+                borrow_probe = false; // slot 0 is reserved for n_ubatch tokens now, on top of the cache sized without it
                 backend_buft_big.clear();
             }
         }
@@ -932,7 +962,7 @@ void llama_context::sched_reserve() {
     const uint32_t n_seqs = cparams.n_seq_max;
     // with --moe-borrow-ub the larger ubatches run in GSLOT_BIG, reserved at the end
     const uint32_t n_tokens_big = std::min(cparams.n_ctx, cparams.n_ubatch);
-    const uint32_t n_tokens = borrow_ub > 0 ? std::min(n_tokens_big, borrow_ub) : n_tokens_big;
+    const uint32_t n_tokens = (borrow_ub > 0 || borrow_probe) ? std::min(n_tokens_big, borrow_ub > 0 ? borrow_ub : cparams.moe_borrow_ub) : n_tokens_big;
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -4707,6 +4737,8 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_defer             =*/ false,
+        /*.moe_cache_reserve           =*/ 0,
+        /*.moe_cache_internal_reserve  =*/ 0,
         /*.moe_borrow_ub               =*/ 0,
         /*.graph_slots                 =*/ false,
         /*.kv_stream                   =*/ false,
