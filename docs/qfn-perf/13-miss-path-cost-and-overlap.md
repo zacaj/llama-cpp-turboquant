@@ -147,9 +147,30 @@ Not yet checked: that the MTP round's 4-5 gaps are the same thing (they are like
 
 Per token the llama-Strata wall gap is 2.5 ms (24.8 vs 22.3); this host gap is about half of it.
 
+## Host gap A/B: backend sampling and the reasoning budget (2026-12-12)
+
+No-spec `code` prompt (600 tokens, 16K ctx, `-ub 4096 --moe-borrow-ub 31`, cache 14,371 MiB, `LLAMA_QWEN4EXP_NO_PLE=1`, 512 MiB
+internal reserve), 6 samples per server, 3 servers per arm, interleaved. Hit rate 91.4-91.9% in every run (Strata: 91.2%).
+
+| arm | decode median per server (t/s) | mean |
+|---|---|---|
+| `--reasoning-budget 6000`, CPU sampling (sweep 12) | 46.2, 47.8, 48.1 | 47.4 |
+| `--reasoning-budget 6000` + `--backend-sampling` (sweep 12) | 47.1, 47.1, 47.9 | 47.4 (ignored: the server logs `backend sampling is not compatible with reasoning budget, disabling`) |
+| no reasoning budget, CPU sampling (sweep 13) | 48.5, 48.3, 48.3 | **48.4** |
+| no reasoning budget + `--backend-sampling` (sweep 13) | 49.6, 49.4, 49.4 | **49.4** |
+
+- `--backend-sampling` is **+1.1 t/s (+2.2%)**, every server of that arm faster than every server of the other: about **0.45 ms per
+  token**, roughly half of the 0.83 ms D2H->H2D gap. The sampler chain (top-k 20, top-p, min-p over the ~248K vocab) was the
+  CPU part of it. The rest, ~0.4 ms per token, is still host work.
+- The reasoning budget costs about the same (+1.0 t/s from dropping it, different sweeps, so only suggestive).
+- Backend sampling is **silently disabled** by a reasoning budget (a warning per request, no failure). A config that sets both gets
+  neither's benefit nor an error. (Strata's decode is 54.4 t/s at the same hit rate, so ~5 t/s, 10%, remains.)
+- `NO_PLE=1` and the 14.4 GiB cache (hit rate 91.7%) were in these runs and not in the 42.5 t/s baseline, so 42.5 -> 48.4 mixes
+  those two with the sampling and budget changes; they were not isolated.
+
 ## Open
 
-0. **NEW, first: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token. perf the server's
+0. **First: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
    main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
    248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
@@ -164,6 +185,7 @@ Per token the llama-Strata wall gap is 2.5 ms (24.8 vs 22.3); this host gap is a
 
 ## Log
 
+- 2026-12-12: `--backend-sampling` +1.1 t/s (0.45 ms/token), reasoning budget disables it silently; hit rate 91.7% = Strata's; decode 49.4 vs 54.4.
 - 2026-12-11: Strata check. The >= 200 us GPU gaps attributed to doorbells are per-token D2H->H2D host round trips (150 per 150 tokens,
   0.83 ms each) and D2H->D2H (109, 0.44 ms/token); Strata has none. The CPU miss path is not the 1.2 ms/token item.
 - 2026-12-11: 4-row Q2_0 dot with shared sum(y): -6% on 1 thread, +70% slower on 7. Dropped.
