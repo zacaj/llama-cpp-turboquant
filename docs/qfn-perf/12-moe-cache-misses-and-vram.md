@@ -181,6 +181,21 @@ Strata's `GET /metrics` `engine.vram_*_mib` against llama's load log (`-ub 4096 
 | free at idle | 2,492 now; ~900 after the cache takes the freed buffer | ~436 |
 | other programs (desktop) | 255 | 433 |
 
+**With the MTP / draft config (2026-12-12, 16K ctx, `LLAMA_QWEN4EXP_NO_PLE=1`, `--moe-cache-mib -700`, 512 MiB internal reserve, `--spec-draft-n-ubatch 256`).** Strata runs `strata-swift-iq3_xxs.json` (drafting reported as `dflash2`, `spec` 8, `mtp_max` 6; its `/metrics`), llama the `draft-mtp` sidecar with Q2_0 experts. MiB:
+
+| | llama (draft) | Strata (draft) |
+|---|---|---|
+| dense weights | 3,722 | 3,460 |
+| KV + recurrent state | 391 (204 + 51 KV, 125.5 RS, draft KV 8.5 + 2.1) | 778 (`kv`, a wider bucket, see below) |
+| draft weights | 872.8 | 822 (`drafter`) |
+| compute / activations | 137 (slot 0 40.8 + the draft's 96.2); 1,630 borrowed for big ubatches | **2,046** (`act`; 102 in the no-spec config) |
+| **expert cache** | **13,375** | **12,304** (7,435 slots) |
+| free at idle | 599 (idle used 19,865) | 810 (`gpu_mem_used` 20,027, including ~450 of other programs) |
+
+- With the draft the cache is **8.7% larger than Strata's** (13.4 vs 12.3 GiB), not smaller: Strata spends ~2 GiB on `act` in this config (prompt buffers; 102 MiB without a draft).
+- Without `--spec-draft-n-ubatch 256` the draft's compute buffer is **1,525 MiB** and the cache falls to 11,948 MiB. The `mtp` trait in `models.yaml` sets it; a hand-built command line will not.
+- The idle figure is without a long prompt. The draft context and the pool grow on the first requests (a 64-token request added 14 MiB here); a 25K prefill has not been checked with the draft.
+
 **How to read Strata's figures.** Each part is the *drop in free VRAM* (`cudaMemGetInfo`) between phase markers, not a tensor size (`vram_phase` in `engine/src/program/generate.cpp`). Its `kv` bucket is everything allocated after the weights until the KV session is up: the session buffer (KV window and recurrent state), PLE scratch, `d_parts`, mrope tables and the layer-split arena. So it is not comparable to llama's KV buffers. Our device pool (expert copies and workspaces, ~400 MiB at `-ub 4096`, allocated on the first requests) belongs against it: 368 + ~400 is ~770 MiB vs 778 (the pool figure is from memory, not measured here). The earlier "KV -410 MiB for us" and "runtime +530 MiB for us" lines were the same bucket counted two ways and roughly cancel.
 
 **What is left of the gap to Strata's 15.0 GiB cache:** the internal margin (we leave 1,724 MiB at sizing and ~840 MiB goes to the pool and runtime after it; Strata leaves ~436 MiB free), the slot-0 buffer (below) and the dense weights (+324 MiB, unexplained).
