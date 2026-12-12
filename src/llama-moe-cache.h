@@ -64,6 +64,8 @@ public:
         uint64_t upload_bytes = 0; // bytes uploaded by the lookups themselves (misses - cpu of them)
         uint64_t swaps        = 0; // CPU-computed experts swapped in between graphs
         uint64_t swap_bytes   = 0;
+        uint64_t gpu_wait_ns  = 0; // time the device waited for CPU answers (merge kernels), summed over layers
+        uint64_t gpu_waits    = 0;
     };
     virtual counters get_counters() const { return {}; }
 

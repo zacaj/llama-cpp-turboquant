@@ -194,6 +194,20 @@ script: `~/tmp/llama-ab/perf-llama4.sh`.
   Strata (2.3 per token)**. At ~30 us of wake-up and resubmit latency each, that is ~0.4 ms per token, the size of the host gap
   that is left. Where the 13 syncs come from is not known yet.
 
+## Live counter: how long the GPU waits for the CPU (2026-12-12)
+
+No trace needed any more. The fused merge kernels (`moe_weighted_reduction_merge_f32`, and `moe_cache_merge` when it is not fused)
+read the device clock around their spin on the doorbell's `DONE`; the first block of the layer's first token with a miss stores the
+ns in `GGML_MOE_CACHE_DB_WAIT_NS`; the doorbell leader adds it up at the layer's next ring. It is in `timings.moe_cache` as
+`gpu_wait_ms` and `gpu_waits` (per request), and `bench.py` prints `X ms/token GPU waiting for CPU`. (The last wait of a run is
+not counted until the layer rings again; HIP's `wall_clock64()` is assumed to tick at 100 MHz.)
+
+First reading, no-spec `code` prompt, same config as sweep 13 (`--backend-sampling`, cache 14,371 MiB, hit 89.7-91.6%), 4 samples
+of 600 tokens, 50.5 t/s: **0.69-0.78 ms/token** (1.19 in the first sample, which has the warm-up swaps). That is ~3.5% of a
+19.8 ms token: the most the miss path can cost, so even an infinitely fast CPU path would be worth at most ~+1.8 t/s here. The
+12-09 trace estimate was 0.38 ms/token for llama and 0.23 for Strata, a different config (hit rate 85%), so Strata's wait and ours
+are the same order and the miss path is **not** where the remaining ~10% to Strata sits.
+
 ## Open
 
 0. **First: where do llama's 13 `hipStreamSynchronize` per token come from (Strata: 2.3)?** The API trace of one token will show each one's neighbours and spacing. (The question "what does the host do" is answered: nothing, it waits; see the perf section.) Original text:  what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
@@ -211,6 +225,7 @@ script: `~/tmp/llama-ab/perf-llama4.sh`.
 
 ## Log
 
+- 2026-12-12: live GPU-wait counter: 0.69-0.78 ms/token at 50.5 t/s (~3.5% of a token): the cap on what the miss path can cost.
 - 2026-12-12: perf of the main thread: 96% in the HSA busy-wait, <1% llama code; doorbell 126 us each (2.2 rows); 13 syncs per token vs 2.3 in Strata is the suspect for the remaining ~0.4 ms.
 - 2026-12-12: `--backend-sampling` +1.1 t/s (0.45 ms/token), reasoning budget disables it silently; hit rate 91.7% = Strata's; decode 49.4 vs 54.4.
 - 2026-12-11: Strata check. The >= 200 us GPU gaps attributed to doorbells are per-token D2H->H2D host round trips (150 per 150 tokens,

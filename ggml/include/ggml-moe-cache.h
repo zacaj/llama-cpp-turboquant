@@ -66,6 +66,7 @@
 #define GGML_MOE_CACHE_DB_N_CPU    1
 #define GGML_MOE_CACHE_DB_N_TOKENS 2
 #define GGML_MOE_CACHE_DB_DONE     32 // its own cache line
+#define GGML_MOE_CACHE_DB_WAIT_NS  48 // its own cache line: ns the device waited for DONE in the last graph (written by the merge, read and zeroed by the leader)
 #define GGML_MOE_CACHE_DB_POS      64
 #define GGML_MOE_CACHE_DB_EXPERT(max_ids)        (GGML_MOE_CACHE_DB_POS + (max_ids))
 #define GGML_MOE_CACHE_DB_X(max_ids)             (((GGML_MOE_CACHE_DB_POS + 2*(max_ids)) + 63) & ~63)

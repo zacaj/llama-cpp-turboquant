@@ -1466,6 +1466,8 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
             __func__, cpu_layers.size(), n_threads, cpu_budget, n_swaps_max, [&]() { size_t b = 0; for (auto & d : db_bufs) { b += ggml_backend_buffer_get_size(d.get()); } return b; }()/1024.0/1024.0);
     }
 
+    std::atomic<uint64_t> gpu_wait_ns{0}; // the time the device spent waiting for the CPU's answers (merge kernels), summed over layers
+    std::atomic<uint64_t> gpu_waits{0};
     int64_t cpu_t[7] = {};  // doorbells with misses, unused, us of: quantize, gate/up, act, down; rows computed
 
     void stop_cpu_misses() {
@@ -1499,6 +1501,12 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
                 const int32_t seq = db[GGML_MOE_CACHE_DB_SEQ];
                 if (seq != db[GGML_MOE_CACHE_DB_DONE]) {
                     std::atomic_thread_fence(std::memory_order_acquire);
+                    // the wait the device recorded for this layer's previous graph (see moe_cache_merge)
+                    if (const int32_t w = db[GGML_MOE_CACHE_DB_WAIT_NS]) {
+                        gpu_wait_ns += (uint64_t) (w & ~1);
+                        gpu_waits++;
+                        ((volatile int32_t *) cl.db)[GGML_MOE_CACHE_DB_WAIT_NS] = 0;
+                    }
                     cpu_compute(cl);
                     std::atomic_thread_fence(std::memory_order_release);
                     ((volatile int32_t *) cl.db)[GGML_MOE_CACHE_DB_DONE] = seq;
@@ -2361,6 +2369,8 @@ llama_moe_cache_fork::counters llama_moe_cache_fork::get_counters() const {
         c.cpu    += st->cpu;
         c.upload_bytes += st->bytes;
     }
+    c.gpu_wait_ns = pimpl->gpu_wait_ns.load();
+    c.gpu_waits   = pimpl->gpu_waits.load();
     c.swaps      = pimpl->n_swaps;
     c.swap_bytes = pimpl->swap_bytes;
     for (const auto & g : pimpl->groups) {

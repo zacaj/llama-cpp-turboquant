@@ -185,6 +185,9 @@ json server_slot_stats::to_json() const {
             // CPU-computed experts moved into the cache beside the graphs (not a stall)
             {"swaps",       moe_now.swaps - moe_begin.swaps},
             {"swap_mib",    (double) (moe_now.swap_bytes - moe_begin.swap_bytes) / (1024.0 * 1024.0)},
+            // time the device spent waiting for the CPU's answers (exposed doorbell wait), summed over layers; per token it is gpu_wait_ms / tokens
+            {"gpu_wait_ms", (double) (moe_now.gpu_wait_ns - moe_begin.gpu_wait_ns) / 1e6},
+            {"gpu_waits",   moe_now.gpu_waits - moe_begin.gpu_waits},
             // the experts in the device cache when the request ended, of all the model's routed experts
             {"resident", moe_now.resident},
             {"total",    moe_now.total},

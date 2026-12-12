@@ -13,6 +13,19 @@ static __device__ __forceinline__ uint64_t moe_wr_u64(const int32_t * p) {
     return (uint64_t)(uint32_t)p[0] | ((uint64_t)(uint32_t)p[1] << 32);
 }
 
+// a free-running device clock in ns, to time the waits for the CPU (HIP: the 100 MHz wall clock of the GCN/RDNA parts)
+static __device__ __forceinline__ uint64_t moe_wr_clock_ns() {
+#if defined(GGML_USE_HIP)
+    return (uint64_t) wall_clock64() * 10;
+#elif defined(__CUDA_ARCH__)
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0;
+#endif
+}
+
 // fused merge + weighted reduction: thread 0 of each block does the doorbell spin-wait
 // (one PCIe read per block, not per thread), then all threads read from the right buffer
 static __global__ void moe_weighted_reduction_merge_f32(
@@ -42,11 +55,21 @@ static __global__ void moe_weighted_reduction_merge_f32(
                 const int32_t * db = (const int32_t *) moe_wr_u64(state + off_host + GGML_MOE_CACHE_H_DB);
                 const int32_t gen = state[off_pub + GGML_MOE_CACHE_P_GEN];
                 int64_t n_wait = 0;
+                // the first block of the layer's first token with a miss records how long the device waited (a plain store;
+                // the leader reads and zeroes it at the layer's next doorbell, see GGML_MOE_CACHE_DB_WAIT_NS)
+                bool first = blockIdx.y == 0;
+                for (int64_t r = 0; r < token * n_expert_used && first; ++r) {
+                    first = cpu_flags[r] == 0;
+                }
+                const uint64_t t0 = first ? moe_wr_clock_ns() : 0;
                 while (*(const volatile int32_t *)(db + GGML_MOE_CACHE_DB_DONE) != gen) {
                     moe_wr_merge_pause();
                     if (++n_wait > (int64_t)1 << 27) {
                         __trap();
                     }
+                }
+                if (first) {
+                    ((volatile int32_t *) db)[GGML_MOE_CACHE_DB_WAIT_NS] = (int32_t) min((uint64_t) 0x7fffffff, moe_wr_clock_ns() - t0) | 1;
                 }
                 __threadfence_system();
                 s_cpu_ready = 2; // 2 = had misses, now ready

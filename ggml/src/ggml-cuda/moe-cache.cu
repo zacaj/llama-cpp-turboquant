@@ -14,6 +14,19 @@ static __device__ __forceinline__ void moe_cache_pause() {
 #endif
 }
 
+// a free-running device clock in ns, to time the waits for the CPU (HIP: the 100 MHz wall clock of the GCN/RDNA parts)
+static __device__ __forceinline__ uint64_t moe_cache_clock_ns() {
+#if defined(GGML_USE_HIP)
+    return (uint64_t) wall_clock64() * 10;
+#elif defined(__CUDA_ARCH__)
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0;
+#endif
+}
+
 // with a doorbell, the bitmap of the keys a miss may cache (see GGML_MOE_CACHE_P_ADMIT), nullptr if any may
 static __device__ __forceinline__ const uint32_t * moe_cache_admit(const int32_t * pub, const int32_t * db) {
     return db != nullptr && pub[GGML_MOE_CACHE_P_ADMIT] != 0 ? (const uint32_t *) (pub + pub[GGML_MOE_CACHE_P_ADMIT]) : nullptr;
@@ -427,11 +440,21 @@ static __global__ void moe_cache_merge(const float4 * experts, float4 * dst, con
         const int32_t gen = state[off_pub + GGML_MOE_CACHE_P_GEN];
         // bounded, so that a CPU that never answers fails the graph instead of hanging it (~10 s)
         int64_t n_wait = 0;
+        // the block of the first CPU row records how long the device waited (all the blocks of the layer wait for the same
+        // answer, so one is enough; a plain store, the leader reads and zeroes it when the layer rings next)
+        bool first = true;
+        for (int r = 0; r < row && first; ++r) {
+            first = state[off_log + GGML_MOE_CACHE_L_CPU(max_ids) + r] == 0;
+        }
+        const uint64_t t0 = first ? moe_cache_clock_ns() : 0;
         while (*(const volatile int32_t *) (db + GGML_MOE_CACHE_DB_DONE) != gen) {
             moe_cache_pause();
             if (++n_wait > (int64_t) 1 << 27) {
                 __trap();
             }
+        }
+        if (first) {
+            ((volatile int32_t *) db)[GGML_MOE_CACHE_DB_WAIT_NS] = (int32_t) min((uint64_t) 0x7fffffff, moe_cache_clock_ns() - t0) | 1; // |1: nonzero even for a wait under 1 ns
         }
         __threadfence_system();
     }
