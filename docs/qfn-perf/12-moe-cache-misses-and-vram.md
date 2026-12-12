@@ -192,6 +192,10 @@ Strata's `GET /metrics` `engine.vram_*_mib` against llama's load log (`-ub 4096 
 | **expert cache** | **13,375** | **12,304** (7,435 slots) |
 | free at idle | 599 (idle used 19,865) | 810 (`gpu_mem_used` 20,027, including ~450 of other programs) |
 
+- The Strata column above is `strata-swift-iq3_xxs.json`, which drafts with `dflash2`. With **`drafting: mtp`**
+  (`strata-swift-iq3_xxs-mtp.json`, the like-for-like drafter): weights 3,460, kv 778, **drafter 842**, **pool 12,446 (7,520 slots, cache
+  12,441 MiB)**, act 1,860, free 840, own 19,607, `gpu_mem_used` 20,086. So the cache comparison with the like-for-like drafter is
+  **13,375 vs 12,441 MiB: ours 7.5% (934 MiB) larger**.
 - With the draft the cache is **8.7% larger than Strata's** (13.4 vs 12.3 GiB), not smaller: Strata spends ~2 GiB on `act` in this config (prompt buffers; 102 MiB without a draft).
 - Without `--spec-draft-n-ubatch 256` the draft's compute buffer is **1,525 MiB** and the cache falls to 11,948 MiB. The `mtp` trait in `models.yaml` sets it; a hand-built command line will not.
 - The idle figure is without a long prompt. The draft context and the pool grow on the first requests (a 64-token request added 14 MiB here); a 25K prefill has not been checked with the draft.
