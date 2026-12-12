@@ -5445,7 +5445,12 @@ llama_moe_cache_stats llama_context::moe_cache_get_stats() const {
     llama_moe_cache_stats res = {};
     if (moe_cache) {
         const auto c = moe_cache->get_counters();
-        res = { c.hits, c.misses, c.cpu, c.resident, c.total, c.upload_bytes, c.swaps, c.swap_bytes };
+        res = { c.hits, c.misses, c.cpu, c.resident, c.total, c.upload_bytes, c.swaps, c.swap_bytes, 0 };
+        // the cache's buffers; memory_breakdown also counts the fork's host slot maps, a few KiB
+        for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+            GGML_UNUSED(buft);
+            res.cache_bytes += size;
+        }
     }
     return res;
 }

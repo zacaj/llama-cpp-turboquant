@@ -188,6 +188,8 @@ json server_slot_stats::to_json() const {
             // the experts in the device cache when the request ended, of all the model's routed experts
             {"resident", moe_now.resident},
             {"total",    moe_now.total},
+            // the cache's size in device memory (Strata's expert_cache_mib), the same at every request
+            {"cache_mib", (double) moe_now.cache_bytes / (1024.0 * 1024.0)},
         };
     }
 

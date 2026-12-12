@@ -1760,6 +1760,7 @@ extern "C" {
         uint64_t upload_bytes;
         uint64_t swaps;
         uint64_t swap_bytes;
+        uint64_t cache_bytes; // the device memory of the cache itself (the expert slots, all devices), fixed once allocated
     };
     LLAMA_API struct llama_moe_cache_stats llama_moe_cache_get_stats(const struct llama_context * ctx);
 
