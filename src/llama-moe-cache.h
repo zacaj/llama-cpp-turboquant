@@ -61,6 +61,9 @@ public:
         uint64_t cpu    = 0;
         uint64_t resident = 0;
         uint64_t total    = 0;
+        uint64_t upload_bytes = 0; // bytes uploaded by the lookups themselves (misses - cpu of them)
+        uint64_t swaps        = 0; // CPU-computed experts swapped in between graphs
+        uint64_t swap_bytes   = 0;
     };
     virtual counters get_counters() const { return {}; }
 

@@ -170,11 +170,21 @@ json server_slot_stats::to_json() const {
     const uint64_t moe_hits   = moe_now.hits   - moe_begin.hits;
     const uint64_t moe_misses = moe_now.misses - moe_begin.misses;
     if (moe_hits + moe_misses > 0) {
+        const uint64_t moe_cpu      = moe_now.cpu - moe_begin.cpu;
+        const uint64_t moe_uploaded = moe_misses - std::min(moe_misses, moe_cpu); // missed, then uploaded by the lookup: still a miss
+        const double   moe_total    = (double) (moe_hits + moe_misses);
         base["moe_cache"] = {
             {"hits",   moe_hits},
             {"misses", moe_misses},
-            {"cpu",    moe_now.cpu - moe_begin.cpu},
-            {"hit_rate", (double) moe_hits / (double) (moe_hits + moe_misses)},
+            {"cpu",    moe_cpu},
+            {"hit_rate", (double) moe_hits / moe_total},
+            // where the lookups went, as shares of all of them: hit_rate + upload_rate + cpu_rate = 1
+            {"upload_rate", (double) moe_uploaded / moe_total},
+            {"cpu_rate",    (double) moe_cpu / moe_total},
+            {"upload_mib",  (double) (moe_now.upload_bytes - moe_begin.upload_bytes) / (1024.0 * 1024.0)},
+            // CPU-computed experts moved into the cache beside the graphs (not a stall)
+            {"swaps",       moe_now.swaps - moe_begin.swaps},
+            {"swap_mib",    (double) (moe_now.swap_bytes - moe_begin.swap_bytes) / (1024.0 * 1024.0)},
             // the experts in the device cache when the request ended, of all the model's routed experts
             {"resident", moe_now.resident},
             {"total",    moe_now.total},

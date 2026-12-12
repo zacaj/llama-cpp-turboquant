@@ -44,8 +44,10 @@ namespace {
 // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
 // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
 struct moe_cache_lru {
-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
-    static constexpr float crf_half_life = 128.0f; // tokens
+    // 8 classes is the class of CRF_max for the default half-life of 128 tokens: floor(log2(1/(1 - 2^(-1/128)))) = 7. A shorter
+    // half-life (LLAMA_MOE_CACHE_HALF_LIFE) leaves the top classes empty, a longer one clamps CRF at the last class
+    static constexpr int   n_class  = 8;
+    float crf_half_life = 128.0f; // tokens
 
     int32_t n_expert = 0;
     int32_t n_slots  = 0;
@@ -76,7 +78,6 @@ struct moe_cache_lru {
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
         this->empty    = n_slots;
@@ -988,6 +989,18 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
         }
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
+        // LLAMA_MOE_CACHE_HALF_LIFE: tokens for a use of an expert to lose half its weight in the CRF that ranks swaps and
+        // evictions (default 128); an explicit value that is not a positive number is an error, not a fallback
+        float crf_half_life = 128.0f;
+        if (const char * env = getenv("LLAMA_MOE_CACHE_HALF_LIFE")) {
+            char * end = nullptr;
+            const float v = strtof(env, &end);
+            if (end == env || *end != '\0' || !(v >= 1.0f) || !std::isfinite(v)) {
+                throw std::runtime_error(std::string("LLAMA_MOE_CACHE_HALF_LIFE must be a number of tokens >= 1, got '") + env + "'");
+            }
+            crf_half_life = v;
+            LLAMA_LOG_INFO("%s: MoE cache CRF half-life = %.1f tokens (LLAMA_MOE_CACHE_HALF_LIFE)\n", __func__, (double) v);
+        }
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -1001,6 +1014,7 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
                 g.n_slots = 0;
                 continue;
             }
+            g.lru.crf_half_life = crf_half_life;
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -2345,7 +2359,10 @@ llama_moe_cache_fork::counters llama_moe_cache_fork::get_counters() const {
         c.hits   += st->hits;
         c.misses += st->misses;
         c.cpu    += st->cpu;
+        c.upload_bytes += st->bytes;
     }
+    c.swaps      = pimpl->n_swaps;
+    c.swap_bytes = pimpl->swap_bytes;
     for (const auto & g : pimpl->groups) {
         c.resident += (uint64_t) g.lru.n_filled;
     }

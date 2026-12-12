@@ -501,8 +501,8 @@ struct server_slot_stats {
 
     // MoE expert cache counters (llama_moe_cache_get_stats) at the start and at the latest update of this request
     // the slot's context is shared by all slots, so the delta also counts other slots' lookups made meanwhile
-    llama_moe_cache_stats moe_begin = {0, 0, 0, 0, 0};
-    llama_moe_cache_stats moe_now   = {0, 0, 0, 0, 0};
+    llama_moe_cache_stats moe_begin = {};
+    llama_moe_cache_stats moe_now   = {};
 
     // can only move one direction: start -> prompt -> gen
     void update_prompt_start(llama_moe_cache_stats moe) {

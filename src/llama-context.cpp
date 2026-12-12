@@ -5410,10 +5410,10 @@ void llama_perf_context_reset(llama_context * ctx) {
 }
 
 llama_moe_cache_stats llama_context::moe_cache_get_stats() const {
-    llama_moe_cache_stats res = { 0, 0, 0, 0, 0 };
+    llama_moe_cache_stats res = {};
     if (moe_cache) {
         const auto c = moe_cache->get_counters();
-        res = { c.hits, c.misses, c.cpu, c.resident, c.total };
+        res = { c.hits, c.misses, c.cpu, c.resident, c.total, c.upload_bytes, c.swaps, c.swap_bytes };
     }
     return res;
 }
