@@ -136,6 +136,8 @@ than the 3.5 µs floor — ~6.3 ms of dead time buying ~4.3 ms of work. That one
 | GDN_REPLAY port | −480 MiB VRAM, speed-neutral | 08 |
 | **tail-aware checkpoint break** (mid-prompt breaks need a worthwhile batch; fine spacing only in the tail) | chunks **12 → 7**, cold prefill **699.6 → 868.8 t/s (+24.9%)**, with late-edit reuse, append reuse and both latencies unchanged — Pareto-dominant. `LLAMA_CKPT_BREAK_TAIL=0` gives 4 chunks / 1032.6 t/s (**1.485×**) for +3.2 s on a late edit | 05 |
 | borrow 512 + QSA re-pool bound + cache 10,960 (MTP config): −280 MiB VRAM from the bound, +1.75 points of hit rate (90.5 → 92.25%), t/s +4–6% | 12 |
+| auto-fill kept slot 0's pre-borrow 1630 MiB buffer (the re-reserve reused the scheduler, which never shrinks): `moe_cache_init` now drops it. Slot 0 1630 → 8–41 MiB, ~1.6 GiB idle VRAM freed, prefill 870–875 t/s unchanged (`code-25k`), decode within noise. **The cache is not yet resized to use it** | 12 |
+| `GGML_OP_OFFLOAD_MIN_BATCH=100000` to remove the ~450 MiB offload floor of the compute buffer | cache +113–730 MiB, but `code-25k` prefill 873 → ~110 t/s. Rejected; borrow instead (`--moe-borrow-ub 31`) | 12 |
 
 **Tried and did not work** — do not re-propose without new evidence:
 
@@ -284,6 +286,8 @@ Against the ~7 ms/round MTP gap:
 | Fuse the 134 unfused elementwise nodes | **0.47 ms/round** | shexp tail 4 models, GDN `a_softplus*ssm_a` 12 | cheap, upstreamable, uses machinery that already works |
 | Hand-placed 2-stream fork/join | **≤0.83 ms/round**, uncertain | every model on ROCm | never tried. The depth-based bound may understate it under the count model |
 | The >64 µs gaps | ~1.1 ms/token | — | 1,090/window, host-side (MoE resolve, sampling, spec bookkeeping). **Not localized** |
+| **Size the MoE cache after the borrow-aware reserve** (auto-fill) | the freed slot-0 buffer (~1.6 GiB) plus half the 1 GiB internal margin: cache ~12.7 → ~14.8 GiB at 16K ctx vs Strata's 15.0; hit rate 85% → ~88–90% expected (not measured), a few % t/s | any model with `--moe-cache-mib -N` and borrowing | fix in 12 "Open" item 1; watch free VRAM after a 25K prefill and with a draft |
+| **Dense-weight discrepancy**, ours 3,784 MiB vs Strata's 3,460 | ~324 MiB of cache | any | not investigated; see 12 "Open" item 2 |
 | **KV streaming** (page KV between host pinned RAM and VRAM pool) | ~+2.4 t/s from cache gain (16K simulation: 93→99% hit, 10960→14051 MiB cache); ~15 ms/step copy overhead for 384 MiB streamed at PCIe 4.0. Net gain depends on overlap quality | any model at long context | achyudh/llama.cpp fork has working impl (page-based, double-buffered, copier thread); Strata uses similar approach. Managed-memory shortcut ruled out (see ledger) |
 | Prefill (3× slower than Strata) | 570 vs 1,690 t/s | any CPU-offloaded MoE | never profiled | 
 | Upstream issue: merged-tensor regression | −4.4% for others | QWEN35, QWEN4EXP | converter emits them as of `2280f0fd1`; costs us nothing |

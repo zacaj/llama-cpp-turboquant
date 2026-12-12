@@ -168,9 +168,36 @@ Largest llama kernel items per round: `mul_mat_vec_q` 5.4 ms (333 dispatches), `
 Strata's MoE runs as a fused gate+up (`native_gu_fused`) and a down kernel, with a separate doorbell publish. Llama runs
 quantize, gate/up, down, and cache `resolve` / `merge` passes. `merge` is overhead from the CPU-miss design.
 
+## VRAM breakdown vs Strata (2026-12-11, Swift-Qwen3.8-Flash IQ3_XXS, 7900 XT 20,464 MiB, 16K ctx, no spec)
+
+Strata's `GET /metrics` `engine.vram_*_mib` against llama's load log (`-ub 4096 --moe-borrow-ub 31 --moe-cache-mib -700`, `-ctk/-ctv q8_0`; Strata `--kv int8 --kv-resident 16384`). MiB:
+
+| | llama | Strata |
+|---|---|---|
+| dense weights | 3,784 | 3,460 (weights) |
+| KV + recurrent state | 368 (204 + 51 KV, 112.6 RS) | 778 (`kv`) |
+| compute / activations | 41 (slot 0, after the fix below); 1,630 for the borrowed big slot | 102 (`act`) |
+| expert cache | 12,692 now; ~14.3k with the freed slot-0 buffer; ~14.8k with half the internal margin | 15,022 pool, 9,055 slots |
+| free at idle | 2,492 now; ~900 after the cache takes the freed buffer | ~436 |
+| other programs (desktop) | 255 | 433 |
+
+**How to read Strata's figures.** Each part is the *drop in free VRAM* (`cudaMemGetInfo`) between phase markers, not a tensor size (`vram_phase` in `engine/src/program/generate.cpp`). Its `kv` bucket is everything allocated after the weights until the KV session is up: the session buffer (KV window and recurrent state), PLE scratch, `d_parts`, mrope tables and the layer-split arena. So it is not comparable to llama's KV buffers. Our device pool (expert copies and workspaces, ~400 MiB at `-ub 4096`, allocated on the first requests) belongs against it: 368 + ~400 is ~770 MiB vs 778 (the pool figure is from memory, not measured here). The earlier "KV -410 MiB for us" and "runtime +530 MiB for us" lines were the same bucket counted two ways and roughly cancel.
+
+**What is left of the gap to Strata's 15.0 GiB cache:** the internal margin (we leave 1,724 MiB at sizing and ~840 MiB goes to the pool and runtime after it; Strata leaves ~436 MiB free), the slot-0 buffer (below) and the dense weights (+324 MiB, unexplained).
+
+**The slot-0 buffer, found and fixed.** With `--moe-borrow-ub`, slot 0 should be sized for `min(n_ubatch, borrow_ub)` tokens, but the log still said 1630 MiB for it at borrow 16 and idle VRAM was the same as at borrow 512. The auto-fill reserves once before the cache exists (a 4096-token graph), and the re-reserve reused that scheduler (`sched_new` -> `can_reuse`), which never shrinks. `moe_cache_init` now drops the scheduler when borrowing is enabled. Result at 16K: slot 0 1630 -> 7.7 MiB (borrow 16) / 40.8 MiB (borrow 31); idle free VRAM 888 -> ~2,500 MiB; prefill unchanged on `code-25k` (870-875 t/s at borrow 31 and 512, vs 870-875 before); decode and hit rate within noise. Borrow 31 sits just under `GGML_OP_OFFLOAD_MIN_BATCH` (32), so every graph that offloads host-weight ops (the ~450 MiB floor above) runs in the borrowed slot, for 33 MiB more than borrow 16. **The cache did not grow**: it is still sized from the pre-borrow reserve (12,692 MiB; 12,438 at 32K ctx).
+
+Do not raise `GGML_OP_OFFLOAD_MIN_BATCH` globally to shrink that floor: `code-25k` prefill fell from 873 to ~110 t/s (the offloaded ops are the host-weight expert matmuls).
+
 ## Open
 
-**Fixed 2026-12-11 (uncommitted): the `--moe-cache-mib -N` auto-fill under-reserved VRAM.** Three allocations came after the cache was sized. (1) The second `sched_reserve()` rebuilt the scheduler, because `graph_max_nodes` only counted the MoE term once the cache existed; now the auto-fill counts it too, so the scheduler is reused. (2) The draft model and its context: with a draft, the server now calls `llama_moe_cache_autofill` (`moe_cache_defer`) after the draft exists. (3) The device pool, which grows on the first requests: the internal margin is 1024 MiB, not 256. Heretic Q5_K_M, `-1`, `-ub 2048`, MTP sidecar: cache 12190 MiB (was OOM), 6.8K-token prefill 1292 t/s, decode 50–58 t/s, ~0.5 GiB free after requests. At 256 MiB the pool flushed on every allocation and decode fell to 12 t/s. Cost: every `-1` cache is 768 MiB smaller than before (not re-measured on qfn-strata).
+**To do from this section, in order:**
+1. **Size the cache after the borrow-aware reserve** so it takes the freed ~1.6 GiB (~14.3 GiB at 16K ctx), plus half the 1 GiB internal margin (512 MiB, ~14.8 GiB). Keep the cache larger than the borrowed slot (1630 MiB). Risk: with a draft model and the pool growing on first requests, ~390 MiB free at idle may be too tight; check free VRAM after a 25K prefill, and with the Heretic MTP config that set the 1 GiB margin. Then re-run `code-25k` (hit rate was 84-89% at the old size; a +1.7 GiB step gave about +3 points in sweep 6).
+2. **The dense-weight discrepancy:** ours 3,784 MiB vs Strata's 3,460 (+324). Not looked into. Candidates: which tensors are on the GPU (`-ot per_layer_token_embd=CPU` on ours vs Strata's `--ple-io direct`), the output/embedding quantization, and anything we keep resident that Strata streams.
+3. **KV streaming** is item 4 in the ranked list below and in `00-STATE` section 4. With Strata's numbers it has little to gain at 16K: the real KV difference is small once the buckets are compared, so streaming matters for long context, not for this gap.
+4. Make the hidden 1 GiB internal margin an option (`--moe-cache-margin-mib`?); it is invisible today except in the log.
+
+**Fixed 2026-12-11: the `--moe-cache-mib -N` auto-fill under-reserved VRAM.** Three allocations came after the cache was sized. (1) The second `sched_reserve()` rebuilt the scheduler, because `graph_max_nodes` only counted the MoE term once the cache existed; now the auto-fill counts it too, so the scheduler is reused. (2) The draft model and its context: with a draft, the server now calls `llama_moe_cache_autofill` (`moe_cache_defer`) after the draft exists. (3) The device pool, which grows on the first requests: the internal margin is 1024 MiB, not 256. Heretic Q5_K_M, `-1`, `-ub 2048`, MTP sidecar: cache 12190 MiB (was OOM), 6.8K-token prefill 1292 t/s, decode 50–58 t/s, ~0.5 GiB free after requests. At 256 MiB the pool flushed on every allocation and decode fell to 12 t/s. Cost: every `-1` cache is 768 MiB smaller than before (not re-measured on qfn-strata).
 
 Original analysis (the pre-fix state, for reference): the auto-fill in `src/llama-context.cpp` sized the cache from the free VRAM after the first `sched_reserve()`, then re-reserved. It left out two costs:
 - The re-reserve allocates a second compute buffer unless `--moe-borrow-ub` is set. Heretic Q5_K_M at `-1` with `-ub 2048` (uncommitted `models.yaml` rule, no borrow): cache 14231 MiB, the re-reserve needed 1734 MiB, OOM at warmup.
