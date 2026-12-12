@@ -64,16 +64,33 @@ Reading it:
     inside the 229 us are counted as bandwidth.
   - The measured 229 us also hides latency: thread-pool wake-up, quantize and the final sync are not bandwidth.
 
+## The CPU path, as read (2026-12-11; `cpu_compute` and `cpu_task_*` in `src/llama-moe-cache-fork.cpp`)
+
+- **Shapes** (Swift-Qwen3.8-Flash): `n_embd` 2560, expert FFN width `n_ff` 640. Gate and up rows are 2560 elements, **down rows only 640**.
+- **Types of the cached experts** (cache init log): `q2_0` in 30 layers, `iq4_nl` in 18. Q2_0 is the fork's own type; its x86 dot is an
+  AVX2 loop over two 64-weight blocks per step, with one float horizontal sum per row.
+- **Per doorbell**: quantize the input row(s), then three pooled phases, each ending in a barrier: gate+up (`n_cpu * 20` tasks of
+  32 rows, gate and up rows dotted in turn), activation (`n_cpu` tasks, scalar `expf` over 640 values and a requantize), down
+  (`n_cpu * 20` tasks of 128 rows). With ~4.5 experts that is ~90 tasks per phase for 7 threads (~13 each).
+- **One `vec_dot` call per weight row** (`nrc = 1`, through a function pointer), so a call reads a short row: ~160 B (Q2_0 gate/up),
+  ~360 B (IQ4_NL down), ~725 B (IQ4_NL gate/up). At the measured ~34 GB/s that is 5-20 ns per call, 20-80 cycles: the per-call
+  overhead (indirect call, the horizontal sum, the scalar store, fp16 scale conversions) is a large share of it. The kernel is
+  probably **latency / instruction bound, not bandwidth bound**, which would explain 47% of the plain-read ceiling. Not measured.
+- The barriers (CAS epoch publish, spinning helpers, 2 ms spin after a run) are cheap in themselves, but each phase waits for its
+  slowest task; with 13 tasks per thread and a 90-task phase one extra task is ~8%.
+
 ## Open
 
-1. **Read the doorbell kernels** (`src/llama-moe-cache-fork.cpp` around the `run(n, fn)` helpers and the gate/up and down
-   workers; the dot kernels in `ggml/src/ggml-cpu/`): how rows are split over threads, what the inner loop costs per byte.
-2. **Time one doorbell with no GPU work running**, for 1, 4 and 7 threads and 1-8 experts, to separate the wake-up and
+1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
+2. **Microbenchmark the same `vec_dot` calls** (Q2_0 and IQ4_NL, gate/up 2560-element rows and down 640-element rows, real
+   expert sizes, 1 and 7 threads, cold from a 3 GiB region so it reads DRAM): ns per row and GB/s, against the 72 GB/s ceiling.
+   Then try a multi-row variant (4 rows per call sharing the input loads, one reduction per call) and see what it reaches.
+3. **Time one doorbell with no GPU work running**, for 1, 4 and 7 threads and 1-8 experts, to separate the wake-up and
    sync latency from the kernel time and to measure the true per-byte rate (a microbenchmark of the same kernels).
-3. **Split by quant type**: what share of the bytes are IQ3_XXS, IQ4_NL, Q6_K etc., and the GB/s of each.
-4. **What does Strata's CPU path reach?** Its doorbell-equivalent is ~0 stall per token; check whether it computes the
+4. **Split by quant type**: what share of the bytes are IQ3_XXS, IQ4_NL, Q6_K etc., and the GB/s of each.
+5. **What does Strata's CPU path reach?** Its doorbell-equivalent is ~0 stall per token; check whether it computes the
    misses faster, or hides them (it reads PCIe in place beside the CPU work).
-5. Only if 1-3 find headroom: the overlap experiment (split misses between CPU and PCIe within one layer).
+6. Only if 2-4 find headroom: the overlap experiment (split misses between CPU and PCIe within one layer).
 
 ## Log
 
