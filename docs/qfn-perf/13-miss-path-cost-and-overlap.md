@@ -240,15 +240,26 @@ upload; the profiler's inflation means the true unprofiled cost is smaller (~0.4
 - The 180 kernel-idle gaps of 200 us or more (0.73 ms/token) contain 679 H2D copy starts, 3.8 per gap.
 - 24.9 H2D per token matches the swaps: the same run reported ~5,900 swaps per 600 tokens, ~10 per token, three tensors each (~0.55 MiB,
   22-39 us at ~25 GB/s), 16.5 MiB per token, 0.67 ms/token of copy engine time.
-- The copies are issued after a graph, in stream order before the next graph's kernels, so the next token's start waits for them:
-  **the swap uploads probably sit on the critical path, ~0.35-0.67 ms/token (2-3%)**. They are what makes the cache hold the hot
-  experts (sweep 2: SWAPS=0 was slower), so removing them is not the fix; **overlapping them with the next graph** is (a side stream
-  with the next graph's layer waiting on its own swap, as Strata's `STRATA_ADAPT_OVERLAP` does). Not checked: which stream they use,
-  and whether the gap shrinks if they are moved off it.
+- **Correction after reading the code** (`before_compute`, `upload_swaps` in `src/llama-moe-cache-fork.cpp`): the swap uploads are
+  *already* on their own stream (`d.upload`, a second backend of the device), issued at the start of a call so that they run
+  beside the graph that follows, and their completion is only waited for at the next call. What `before_compute` does on the
+  host before each graph: sync the compute stream, read the lookup logs (D2H), sync, replay them into the CRF (`replay_logs`),
+  sync the upload stream and complete the last swaps, pick new swaps, publish the state (H2D), queue the ~25 swap copies. The
+  graph launches after that. So the copies are not on the graph's stream; what is on the critical path is the host's work and
+  the ~30 API calls before the launch.
+- **perf says that host work is small**: under 0.2% of the main thread's samples in `before_compute`, `replay_logs` and the HIP
+  copy calls together. Under rocprof every API call is several times slower, which is what stretches the gap: the profiled
+  0.9 ms/token is an upper bound, the unprofiled cost is probably 0.1-0.3 ms/token (the wake-up from the busy-wait plus those
+  calls). There is no unprofiled measure of the GPU idle time at the token boundary yet; the GPU-wait counter does not cover it.
+
+**Where that leaves the ~5 t/s (10%) to Strata** (49.4 vs 54.4 t/s at the same hit rate): the 12-09 no-spec table gives ~1.0 ms/token
+of kernel efficiency (llama's `mul_mat_vec_q_moe` against Strata's fused `native_gu_fused`; bf16 matvecs), ~0.3-0.8 ms of cache
+machinery kernels (`moe_cache_resolve` 6.5 us x 48, the merge, the copy), ~0.1-0.4 ms at the token boundary, and the exposed
+doorbell wait (0.7 vs ~0.4). None is large alone; the cheap items are used up.
 
 ## Open
 
-0. **First: overlap the swap uploads with the next graph (above).** Then the next item (device-side token feedback) for what is left.
+0. ~~Overlap the swap uploads with the next graph~~ already done (own stream); the profiled gap is mostly the profiler's own overhead. First, an unprofiled measure of the GPU idle time at the token boundary.
 0b. **Feed the sampled token back on the device.** (needs the server to submit decode N+1 before it has read token N: the loop, stop conditions and grammar all decide on the host; a large change for <= ~0.4 ms/token) (Measured: 0.94 ms/token of gaps left in the profiled run, see above.) The lever is feeding the sampled token back on the device (no host round trip per token, as Strata does) instead of reading it back and uploading it. (Done: what the host does, see the perf section: nothing, it waits; and the 13-syncs idea, refuted just above.) Original text: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
    main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
    248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
