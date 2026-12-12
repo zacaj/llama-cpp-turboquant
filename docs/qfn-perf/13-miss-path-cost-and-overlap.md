@@ -190,27 +190,28 @@ script: `~/tmp/llama-ab/perf-llama4.sh`.
 - The doorbell workers mostly spin: `vec_dot` and quantize are 8.6% of all samples, ~1.2 s of CPU in 14.3 CPU-s. Server log
   (whole run, warm-up and two requests): 4,326 doorbells, 9,446 rows (2.2 per doorbell), **126 us per doorbell** (quantize 3.7,
   gate/up 84.7, act 1.8, down 36.2).
-- From the rocprof traces of 2026-12-09: **1,956 `hipStreamSynchronize` per 150 tokens for llama (13 per token) against 343 for
-  Strata (2.3 per token)**. At ~30 us of wake-up and resubmit latency each, that is ~0.4 ms per token, the size of the host gap
-  that is left. Where the 13 syncs come from is not known yet.
+- **Correction: the 13 syncs per token are not the cause.** From the rocprof API traces of 2026-12-09 (150 tokens), the
+  `hipStreamSynchronize` calls by duration:
 
-## Live counter: how long the GPU waits for the CPU (2026-12-12)
+  | duration | llama per token (time) | Strata per token (time) |
+  |---|---|---|
+  | under 2 us (already done) | 9.0 (0.00 ms) | 0.3 (0.00 ms) |
+  | 2-20 us | 0.2 (0.00 ms) | 0.7 (0.00 ms) |
+  | 20-200 us | 2.7 (0.27 ms) | 0.3 (0.01 ms) |
+  | 0.2-2 ms | 0.1 (0.03 ms) | 1.0 (1.02 ms) |
+  | over 2 ms (the token's compute) | 1.0 (22.06 ms) | 0 |
 
-No trace needed any more. The fused merge kernels (`moe_weighted_reduction_merge_f32`, and `moe_cache_merge` when it is not fused)
-read the device clock around their spin on the doorbell's `DONE`; the first block of the layer's first token with a miss stores the
-ns in `GGML_MOE_CACHE_DB_WAIT_NS`; the doorbell leader adds it up at the layer's next ring. It is in `timings.moe_cache` as
-`gpu_wait_ms` and `gpu_waits` (per request), and `bench.py` prints `X ms/token GPU waiting for CPU`. (The last wait of a run is
-not counted until the layer rings again; HIP's `wall_clock64()` is assumed to tick at 100 MHz.)
-
-First reading, no-spec `code` prompt, same config as sweep 13 (`--backend-sampling`, cache 14,371 MiB, hit 89.7-91.6%), 4 samples
-of 600 tokens, 50.5 t/s: **0.69-0.78 ms/token** (1.19 in the first sample, which has the warm-up swaps). That is ~3.5% of a
-19.8 ms token: the most the miss path can cost, so even an infinitely fast CPU path would be worth at most ~+1.8 t/s here. The
-12-09 trace estimate was 0.38 ms/token for llama and 0.23 for Strata, a different config (hit rate 85%), so Strata's wait and ours
-are the same order and the miss path is **not** where the remaining ~10% to Strata sits.
+  Nine of llama's 13 are no-ops. The token loop in llama is: 14 `hipGraphLaunch` queued in ~0.9 ms of host time, 2 small
+  copies, then one long synchronize for the whole token. Strata never blocks the host for a token's compute (its longest sync
+  is 0.2-2 ms, once per token): it samples on the GPU (`sampler_greedy_kernel`) and streams the token out, so there is no
+  per-token host round trip to wait for. llama has one: readback, host, next input upload, relaunch. The ~0.4 ms per token
+  still left after `--backend-sampling` is probably that round trip's latency (wake-up from the busy-wait, a small D2H and H2D
+  copy each, the first graph launch), not CPU work: perf shows <0.7% of the main thread's samples outside the HSA wait, ~0.1 ms
+  per token. Not measured directly; a rocprof of the current config would show the D2H->H2D gap that is left.
 
 ## Open
 
-0. **First: where do llama's 13 `hipStreamSynchronize` per token come from (Strata: 2.3)?** The API trace of one token will show each one's neighbours and spacing. (The question "what does the host do" is answered: nothing, it waits; see the perf section.) Original text:  what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
+0. **First: how much of the token-boundary round trip is left with `--backend-sampling`?** Re-take the rocprof trace of the current config and read the D2H->H2D gap (it was 0.83 ms/token). If ~0.4 ms remains, the lever is feeding the sampled token back on the device (no host round trip per token, as Strata does) instead of reading it back and uploading it. (Done: what the host does, see the perf section: nothing, it waits; and the 13-syncs idea, refuted just above.) Original text: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
    main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
    248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
@@ -225,6 +226,7 @@ are the same order and the miss path is **not** where the remaining ~10% to Stra
 
 ## Log
 
+- 2026-12-12: refuted: 13 syncs/token (9 are no-ops under 2 us). Strata has no per-token host round trip; llama's one costs ~0.4 ms/token after backend sampling (estimate).
 - 2026-12-12: live GPU-wait counter: 0.69-0.78 ms/token at 50.5 t/s (~3.5% of a token): the cap on what the miss path can cost.
 - 2026-12-12: perf of the main thread: 96% in the HSA busy-wait, <1% llama code; doorbell 126 us each (2.2 rows); 13 syncs per token vs 2.3 in Strata is the suspect for the remaining ~0.4 ms.
 - 2026-12-12: `--backend-sampling` +1.1 t/s (0.45 ms/token), reasoning budget disables it silently; hit rate 91.7% = Strata's; decode 49.4 vs 54.4.
