@@ -228,9 +228,28 @@ sampled token still goes back to the host, which uploads the next input (the H2D
 start. The lever is **feeding the sampled token back to the next graph on the device**, so there is no per-token readback and
 upload; the profiler's inflation means the true unprofiled cost is smaller (~0.4 ms/token estimated above).
 
+## What fills the token-boundary gaps: the swap uploads (2026-12-12, same `gap-bs` trace)
+
+`run_memory_copy_trace.csv` against the kernel timeline (150 tokens, profiled, so absolute times are inflated):
+
+| | per token | copy time | kernels running meanwhile |
+|---|---|---|---|
+| H2D copies | **24.9** | 0.67 ms | 47.5% (the rest, ~0.35 ms/token, with the GPU idle) |
+| D2H copies | 2.2 | 0.07 ms | 0% |
+
+- The 180 kernel-idle gaps of 200 us or more (0.73 ms/token) contain 679 H2D copy starts, 3.8 per gap.
+- 24.9 H2D per token matches the swaps: the same run reported ~5,900 swaps per 600 tokens, ~10 per token, three tensors each (~0.55 MiB,
+  22-39 us at ~25 GB/s), 16.5 MiB per token, 0.67 ms/token of copy engine time.
+- The copies are issued after a graph, in stream order before the next graph's kernels, so the next token's start waits for them:
+  **the swap uploads probably sit on the critical path, ~0.35-0.67 ms/token (2-3%)**. They are what makes the cache hold the hot
+  experts (sweep 2: SWAPS=0 was slower), so removing them is not the fix; **overlapping them with the next graph** is (a side stream
+  with the next graph's layer waiting on its own swap, as Strata's `STRATA_ADAPT_OVERLAP` does). Not checked: which stream they use,
+  and whether the gap shrinks if they are moved off it.
+
 ## Open
 
-0. **First: feed the sampled token back on the device.** (Measured: 0.94 ms/token of gaps left in the profiled run, see above.) The lever is feeding the sampled token back on the device (no host round trip per token, as Strata does) instead of reading it back and uploading it. (Done: what the host does, see the perf section: nothing, it waits; and the 13-syncs idea, refuted just above.) Original text: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
+0. **First: overlap the swap uploads with the next graph (above).** Then the next item (device-side token feedback) for what is left.
+0b. **Feed the sampled token back on the device.** (needs the server to submit decode N+1 before it has read token N: the loop, stop conditions and grammar all decide on the host; a large change for <= ~0.4 ms/token) (Measured: 0.94 ms/token of gaps left in the profiled run, see above.) The lever is feeding the sampled token back on the device (no host round trip per token, as Strata does) instead of reading it back and uploading it. (Done: what the host does, see the perf section: nothing, it waits; and the 13-syncs idea, refuted just above.) Original text: what does the host do between the logits D2H and the next input H2D?** ~0.8-1.3 ms per token; backend sampling takes ~0.45 of it (A/B above). perf the server's
    main thread across a decode; check sampling (`--backend-sampling` / backend samplers, the top-k/top-p/min-p chain over the
    248K vocab on the CPU), the server loop (slot update, JSON/SSE, detokenize) and whatever the extra D2H->D2H gap is.
 1. ~~Read the doorbell kernels~~ done, see "The CPU path, as read".
