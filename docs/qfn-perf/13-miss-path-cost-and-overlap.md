@@ -278,6 +278,39 @@ doorbell wait (0.7 vs ~0.4). None is large alone; the cheap items are used up.
 - The hit rate here is 82.7-86.9% against Strata's 94.5% in the old table (12.15 GiB cache, `code`-class prompt), with a cache that
   is now bigger than Strata's. So the lever is the hit rate / what is cached, and the CPU path cost per miss, more than capacity.
 
+## MTP: expert overlap by draft depth, and the swap rule vs Strata's (2026-12-12, sweeps 16-18)
+
+**Overlap** (`tools/mct_depth.py` on a `LLAMA_MOE_CACHE_TRACE` of one MTP run, `code` prompt, target model only; 256 verify windows of k=5,
+48 layers). A record holds `k*8` ids, so the token index in the ubatch is the depth.
+
+| depth | experts shared with token 0 | with the previous token |
+|---|---|---|
+| 1 | 0.39 | 0.39 |
+| 2 | 0.31 | 0.37 |
+| 3 | 0.27 | 0.38 |
+| 4 | 0.24 | 0.38 |
+| plain decode, consecutive (k=1) | | 0.32 |
+
+Adjacent tokens share ~38% of their 8 experts at every depth (a bit more than plain decode's 32%); overlap with the window's first token
+decays to 0.24. A 5-token window touches ~25-30 distinct experts per layer, which fits MTP's lower hit rate (83-87% vs 91% no-spec) and its
+larger exposed wait. The MTP head's own experts are not in the trace.
+
+**Half-life** (sweep 17, MTP, `LLAMA_MOE_CACHE_HALF_LIFE`, 2 runs each): no effect. Hit 85-86% at 128/64/32/16; decode 79/79/77/76 t/s (noise
+is as large). Swaps per graph 51/95/154/154 (uploads 63 -> 202 GB), so shorter only costs bandwidth.
+
+**Strata's rule** (`peer_experts.cpp` `adapt`, `generate.cpp`): the same 1.5 gain, plus a candidate floor of a decayed count >= 2.0, up to 160
+swaps per round, one round per verify window (`--adapt-every 1`), decay 0.97 *per round* (half-life ~23 rounds = ~23 tokens no-spec, ~80 with MTP),
+every window row counted incl. rejected drafts. Its logs show ~40 swaps/window with MTP (~10 no-spec). Ours: ~51 per graph, ~2 graphs per round
+(estimate), so ~2.5x more.
+
+**Candidate floor** (sweep 18, a temporary `LLAMA_MOE_CACHE_SWAP_MIN`, reverted): 0/1/2/3 -> swaps per graph 51/47/45/30, hit 85.5/84.7/84.1/83.0%,
+decode within noise. A floor does not help; at 3 it hurts. The churn from low-history candidates is not the gap to Strata.
+**Hit-rate accounting differs (checked in `expert_source.cpp`):** ours counts *unique* experts per layer lookup (`replay`: `uniq`, hits/(hits+misses)).
+Strata counts hits per *row* (`++d.cache_hits` per token-expert slot, 5443/5917/6153) but misses per unique job (`multi_misses += njobs`; "entries"
+= rows of those jobs, 4.24 vs 3.72 jobs). Its 31.7 hits / 3.7 CPU = 89.5% therefore mixes the two and overstates the unique-expert rate;
+per row it is 31.7/(31.7+4.2) = 88.2%. A window with repeated experts counts them several times as hits. So the 85.8% vs ~89% gap is partly an
+accounting artifact; the real gap is smaller by an unknown amount (needs Strata to report unique hits, or us to report per-row).
+
 ## Open
 
 0. ~~Overlap the swap uploads with the next graph~~ already done (own stream); the profiled gap is mostly the profiler's own overhead. First, an unprofiled measure of the GPU idle time at the token boundary.
@@ -296,6 +329,7 @@ doorbell wait (0.7 vs ~0.4). None is large alone; the cheap items are used up.
 
 ## Log
 
+- 2026-12-12: MTP expert overlap by depth (~38% adjacent, 0.24 vs token 0 at depth 4); half-life 128..16 no effect; swap floor 0..3 no gain (reverted); Strata swaps ~40/window.
 - 2026-12-12: MTP: exposed doorbell wait 1.33 ms/token (4.6 ms of a 41.6 ms round, 11%); backend sampling no effect; hit rate 83-87% vs Strata's 94.5%.
 - 2026-12-12: refuted: 13 syncs/token (9 are no-ops under 2 us). Strata has no per-token host round trip; llama's one costs ~0.4 ms/token after backend sampling (estimate).
 - 2026-12-12: live GPU-wait counter: 0.69-0.78 ms/token at 50.5 t/s (~3.5% of a token): the cap on what the miss path can cost.
