@@ -311,6 +311,220 @@ Strata counts hits per *row* (`++d.cache_hits` per token-expert slot, 5443/5917/
 per row it is 31.7/(31.7+4.2) = 88.2%. A window with repeated experts counts them several times as hits. So the 85.8% vs ~89% gap is partly an
 accounting artifact; the real gap is smaller by an unknown amount (needs Strata to report unique hits, or us to report per-row).
 
+**Hit rate on one basis (2026-12-13, rows = token-expert pairs, `hit_rate_rows`; `code` prompt, `bench.py`):**
+
+| | rows hit | decode t/s |
+|---|---|---|
+| llama no-spec (2 servers x 3 requests) | 91.3, 92.0 | 50-51 |
+| Strata no-spec (earlier notes) | 91.2 | ~54 |
+| llama MTP (1 server x 2 requests) | 88.4 (distinct experts: 84.6-86.3) | ~76-83 |
+| Strata MTP (re-run today, 3 requests) | **88.6** (87.0, 88.6) | **104.4** (97-108) |
+
+The 94.5% quoted for Strata's MTP was from an older run; today both engines fall by ~3 points from no-spec to MTP and agree within noise, so
+**the hit rate is not the MTP gap**. Strata's earlier timing line (2.96 tokens in 28.95 ms/window = 9.8 ms/token) against ours (3.45 tokens in
+~43 ms = 12.5 ms/token) is a 2.7 ms/token (~22%) gap with equal hit rates and a larger cache for us. The last per-phase profile is the 2026-12-06
+table in doc 12 (kernels +3.8 ms, small gaps +2.7, stalls +3.0 per round for llama); it predates the current builds, so a fresh rocprof of
+both on the same prompt is the next step.
+Counting: Strata counts hits per row (`++d.cache_hits` per token-expert pair) and misses per unique job in its timing line only; its DONE-line
+`hit_rate` is per row for both (hit and miss rows).
+
+## MTP head-to-head on current builds (2026-12-13, rocprofv3, the 150-token `decode_window.py` window, 3 requests' worth of warm-up first)
+
+Same window and prompt for both (`prof-llama2.sh mtp-now`, `prof-strata.sh smtp-now` with the profiler wrapper config). Profiled speeds: llama 44.1 t/s,
+Strata 69.1 t/s (unprofiled ~85). Drafts accepted this window: llama 58/159, Strata 72/130 (so llama ran ~92 rounds for 150 tokens, Strata ~78:
+**per-token, not per-round, is the comparison**). Hit rate on this window: llama 96.3% by rows (distinct 95.6%), Strata 94.5%.
+
+| per generated token | llama | Strata |
+|---|---|---|
+| kernels launched | 1,580 | 1,115 |
+| GPU busy (sum of kernel durations) | 13.3 ms | 10.0 ms |
+| gaps < 10 us | 5.6 ms (227k gaps) | 4.0 ms (158k) |
+| gaps 50-1000 us | 2.2 ms (2,398 gaps) | 0.27 ms (405) |
+| gaps 1-5 ms | 1.5 ms (85) | 0.03 ms (1) |
+| API calls | 460 | 124 |
+
+(the llama window also has one 2.06 s idle gap, before the first token, excluded above.) Profiling inflates the llama gaps (69k HIP calls
+vs Strata's 18.6k; its 44 vs ~80 t/s), so the gap columns overstate the unprofiled gap, but the kernel row does not: **llama does ~33% more GPU
+kernel work per token (13.3 vs 10.0 ms) with ~42% more launches**, and has far more medium/large gaps (host round trips and doorbell waits).
+Top llama kernels: `mul_mat_vec_q` 501 ms (31k launches), `mul_mat_vec_q_moe` 401, `mul_mat_q_few_wmma` 162, `moe_weighted_reduction_merge` 98,
+`topk_moe` 49, `moe_cache_resolve` 36, `quantize_q8_1` 34 (25k launches). Strata's kernel names are truncated in the CSV.
+
+**Kernel time by family, ms per generated token** (same profile pair; Strata's families read from its kernel names and sources, so approximate):
+
+| family | llama | Strata |
+|---|---|---|
+| hyper-connection (HC) projections: llama bf16 `mul_mat_vec_f` HC matvecs 2.5 + `dsv4_hc_pre/post` 0.3; Strata `gr_up_q8_q32` + `gr_down_q8_fast` (`gr.cu`/`fused_gr.cu`, "gated residual / hyper-connection") + `rdna_gr_*` | ~2.8 | ~1.5 |
+| routed experts + routing (llama `mmvq_moe`, `wmma`, `merge`, `topk_moe`, `resolve`; Strata `native_gu_fused`, `native_down_*`, `s26_*`, `route*`) | 5.0 | 2.2 |
+| other dense matvecs (llama `mul_mat_vec_q` 3.3; Strata `rdna_kq`, `q6k`, `q5_k`, `small_mmvq`, `mmvq_multi`: which are dense and which expert is a guess) | 3.3 | 3.0-3.5 |
+| doorbell / wait plumbing (Strata `wait_flag_ge`, `copy_rows_from_mapped`, `publish`, `fetch_blobs`) | in `merge`/`resolve` above | 0.8 |
+| everything else (GDN, norms, elementwise, quantize, attention, sampling) | ~2.2 | ~1.9 |
+| total | 13.3 | 10.4 |
+
+**What llama's `mul_mat_vec_f` launches are** (GGUF tensor types plus the kernels' grid sizes): the bf16 ones are the hyper-connection projections,
+`blk.N.hc_{attn,ffn}_{up,down}.weight` (bf16, 10240 <-> 320, four per layer: grid 81920 = the 320-row side, 327680 = the 10240-row side, in
+ncols variants 1-5 for the verify width), plus `ssm_alpha/beta` (bf16, 2560 x 48) and the f32 `ffn_gate_inp` router (512 rows, `float, float` variants).
+So ~190+ launches per forward pass (4 x 48 layers), ~2.5 ms/token of kernel time at 12-15 us each, whatever the width.
+**Correction to the table's reading:** Strata's HC work probably lives in other kernels (it has `STRATA_HC_Q8_TC` / `HC_Q8_BF16TC` paths, and the
+`rdna_kq_kernel` 11k launches may be them), so a bf16-only comparison is not like-for-like. Confirmed afterwards: Strata's `gr_*` kernels ARE its HC (`gr.cu`: "the gated residual / hyper-connection"), run as q8 kernels, ~1.5 ms/token against our ~2.8 (-1.3).
+The two biggest differences are therefore the routed-expert path (~+2.8) and HC (~+1.3); a Strata-style q8 HC kernel is the first concrete item.
+
+**Experiment: the HC projections as q8_0 (2026-12-13, `LLAMA_HC_Q8=1`, a temporary load-time bf16 -> q8_0 conversion in the loader, reverted):**
+MTP `code` prompt, 3 servers each, interleaved. Baseline 79.5 / 82.7 / 82.3 t/s (88.6-88.9% rows hit), q8 78.5 / 70.8 / 76.4 (88.0-88.4%): **~6% slower**,
+no gain. The microbenchmark (`test-backend-ops`) had shown the bf16 10240x320 matvec at 7.8 us = ~840 GB/s, i.e. already bandwidth-bound, so q8
+halves the bytes but each `mul_mat_vec_q` also needs a `quantize_q8_1` launch for the activation (one more small kernel per matvec), and the matvecs
+are launch-latency-bound at this size. The q8 build also allocated ~637 MiB more on the device (4,360 vs 3,722 MiB model buffer; cause not found,
+likely both copies were created), which cost ~1.5 points of cache residency (32.6 -> 31.1%), so the A/B is slightly unfair to q8, but the hit
+rate moved only ~0.5 point. Conclusion: **weight precision is not the HC lever; launch count is**. Strata's win is fusing (its `gr_*` kernels
+quantize the activation and run up/down in one kernel each), so the item is a fused HC down+up kernel, not a q8 weight copy.
+
+## Scope: a fused HC mix op (2026-12-13, read only)
+
+Today (`build_hc_mix` / `build_hc_combine`, `src/models/qwen4exp.cpp`), per HC module (two per layer, so 96 per pass): `rms_norm`+`mul` (gamma), `mul_mat` on the
+merged `hc_down|inject` weight (bf16, [10240 -> 320+4], already one matvec by `create_merged`), `scale`, `silu`, `mul_mat` on `hc_up` ([320 -> 10240]),
+`dsv4_hc_pre_gated` (already fused: sigmoid*xn, mean over the 4 streams), then in `build_hc_combine` `sigmoid`, `scale`, `dsv4_hc_post`: about 9 graph
+nodes, ~9 launches (some already fused by the backend), 2 of them the bf16 matvecs at 12-15 us each. Strata (`gr.cu`, `fused_gr.cu`: `gr_read`/`gr_write`) does a
+module in two kernels (`gr_down_q8_fast`: norm + the down/inject GEMV with the K axis split in chunks; `gr_up_q8_q32`: finish the reduction, silu, the up
+GEMV, sigmoid-gate, stream mean), and the write side in one.
+
+**Proposal: `GGML_OP_DSV4_HC_MIX`** (inputs x [n_embd, hc, nt], gamma, `hc_down_inject`, `hc_up`; outputs mixed [n_embd, nt] and the inject weights
+[hc, nt] with the `2*sigmoid` folded into the output so `build_hc_combine` only calls `dsv4_hc_post`), implemented as 2 kernels like Strata's
+(the up GEMV needs the whole down reduction, so one launch cannot do both without a grid-wide barrier); bf16 weights stay as they are (no q8 copy; the
+experiment above showed that is not the lever), fp32 activations and accumulation, so the numerics are the current ones, only reordered.
+Gate it like the existing fused ops: `cparams.fused_dsv4_hc_mix` resolved in `resolve_fused_ops`, `supports_op` true only for the ROCm/CUDA backend and
+nt <= 8 (decode and the draft; prompt batches keep the composite path), `res->add_fused_node`. The MTP head has its own HC (`nextn.hc_*`), same builder.
+
+Touch list: `ggml.h`/`ggml.c` (op, name, shape rule), `ggml-cuda/dsv4-hc.cu(.cuh)` (two kernels, ~250-350 lines, template on nt 1..8) + dispatch in `ggml-cuda.cu`
+(`supports_op`, `compute_forward`), a CPU reference in `ggml-cpu` (the existing HC ops have one, needed for `test-backend-ops` and for non-GPU splits),
+`llama-context.cpp` (fused-op resolve) and `llama-cparams.h`, the two builders, and a `test-backend-ops` case compared against the composite graph.
+Rough size 600-900 lines.
+
+**Payoff, bounded:** HC is ~2.8 ms/token of kernel time against Strata's ~1.5, so at most ~1.3 ms/token (~10%, 80 -> ~88 t/s at 12.5 ms/token); a realistic 60-80%
+of that is ~0.8-1.0 ms/token (~6-8%). **Risks:** the K-split reduction order changes the float rounding slightly (accept-rate drift, not a bug); the two-kernel
+design still has one intermediate round trip (320 floats per token, tiny); `test-backend-ops` is the only verification before an end-to-end A/B.
+**Checked afterwards: both cheaper steps are already in the build** (the kernel trace has no `unary` silu/sigmoid launches and only 9 `scale_f32`/token: the mmvf
+epilogue already takes `post_op`/`post_scale`, and `dsv4_hc_post_rms_norm_mul` is fused). What is left per token is 300 bf16 matvecs (2.5 ms), ~65 `dsv4_hc_pre`, ~63 `dsv4_hc_post*`, norms.
+Re-reading the numbers, those matvecs sit at the bandwidth floor (1.26 GB of bf16 HC weights per pass at ~800 GB/s = 1.6 ms/pass, 1.56 passes per token), so
+Strata's advantage is probably *bytes* (its `gr_*_q8` kernels read q8 weights, ~0.63 GB/pass) delivered by its own kernel without a separate activation-quantize
+launch. Revises the earlier 'fusion, not precision' reading: the q8_0 experiment lost because ggml's generic `mul_mat_vec_q` is a poor fit for 320-row matvecs, not because
+fewer bytes do not help. A q8_0-weight matvec that reads f32 activations directly (a `mul_mat_vec_f` variant, ~150-250 lines in `mmvf.cu`) plus the load-time conversion
+would be worth ~1.2 ms/token (~10%) by this arithmetic; untested.
+
+Original list of partial steps (superseded): (1) fold `scale`+`silu` into the matvec's epilogue (the CUDA mmvf has a fusion hook for bias/activation; check it), saving 2 launches per module;
+(2) move the `sigmoid`+`scale` of the inject into `dsv4_hc_post`, saving 2 more; these two need no new op and no new kernel.
+
+**Experiment 2: a q8_0-weight matvec in `mmvf.cu` (2026-12-13, `LLAMA_HC_Q8=1`, patch saved at `~/tmp/llama-ab/hc-q8-experiment.patch`, reverted):** a q8_0 branch of
+`mul_mat_vec_f` (f32 activations, no `quantize_q8_1` launch, keeps the epilogue fusions; pair-per-step loop, scale re-read per pair), routed to only for tensors named
+`.hc_*`, with the loader converting the bf16 `hc_{attn,ffn}_{up,down}` weights at load. **The first experiment above was flawed**: the GGUF has *separate* `down` / `up` / `inject`
+tensors (no merged `down_inject`), and my loader hack left the bf16 `ggml_dup_tensor` allocated beside the q8 one (+637 MiB), so that run also lost ~1.5 points of cache.
+Fixed A/B (3 servers each, interleaved, MTP `code`): baseline 82.2 / 78.3 / 82.6 t/s (cache 13,375 MiB, hit 88.7-89.4%), q8 84.5 / 82.9 / 79.3 (cache 13,946 MiB,
+model buffer -562 MiB, hit 89.6-90.0%): **+1.5% at best, inside the +-3 spread**. The hit rate gain (+0.6) is the larger cache. So the bandwidth arithmetic (~1.2 ms/token)
+did not show up: the 12-15 us per launch in situ is latency, not bytes (the 7.8 us microbenchmark number is the best case, with the weights hot and nothing else running),
+or my pair-per-step kernel is not at the floor. Not worth a harder kernel without first measuring the kernel in situ. Weight precision / fusion of the HC matvecs: both ruled out as
+the 1.3 ms/token gap at this effort; what remains is Strata's HC *structure* (two kernels per module, `gr_*` splitting K across the whole GPU).
+
+## Routed-expert path, first look (2026-12-13, the llama MTP profile, kernels grouped by type and grid)
+
+**Correction to the family table:** `mul_mat_q_few_wmma` (1.08 ms/token) is not the expert path. By type and grid it is the dense few-row MMQ: the biggest launch is
+Q5_K with grid 496640 = the 248K-vocab LM head (70 launches x 786 us = 55 ms), the others Q4_K/Q5_K projections. Strata's counterpart is `native_q5_k_mmvq_kernel` (0.55 ms/token,
+which I had under routed experts' neighbours). Moving it: llama routed experts ~3.9 ms/token (not 5.0) against Strata ~2.2, so **+1.7**, and llama dense ~4.4 against ~3.0-3.5.
+
+llama's expert kernels, per launch (Grid Y = token-expert pairs of the window: 20 / 40 / 50 for widths 2.5 / 5 / 6.25 rows of 8 experts):
+- gate/up `mul_mat_vec_q_moe<Q2_0 (type 42), 2, false>` grid 40960: 22 us (Y 20), 46 us (Y 40), 54 us (Y 50).
+- down `mul_mat_vec_q_moe<IQ3_S/IQ2_S/IQ2_XS/IQ4_NL, 2, true>` grid 10240: 56 us (Y 20), 100 us (Y 40), 125 us (Y 50).
+- `moe_weighted_reduction_merge_f32` 35-44 us, `moe_cache_resolve` 8 us, `topk_moe` 10 us per layer.
+Strata's: `native_gu_fused` 43 us, `native_down_lds` 22 us, `route_multi` 12.6 us per layer-window (all widths).
+The down kernel is the outlier: 100-125 us at 5-6 rows against Strata's 22 us for the whole down. `mul_mat_vec_q_moe` scales roughly linearly with Y (one block per pair?), i.e. it does
+not amortise the weight reads across the window's tokens that pick the same expert; Strata's `*_multi` kernels do (adjacent tokens share ~38% of their experts, see the overlap table).
+**Confirmed in the source (`mul_mat_vec_q_moe`, `ggml/src/ggml-cuda/mmvq.cu:1081`):** grid = (rows / 2, experts used [+1 shared]), block = (warp, tokens): *each warp handles one
+token's expert independently* ("No shared memory reduction needed since each warp works alone"; the launcher's own comment: "Expert rows are gathered per token, so a wider block adds
+reduction work without reuse"). So a window of 5 tokens x 8 experts reads 40 expert weights, though it touches ~25-30 distinct ones (overlap table); the duplicate reads go through
+L2 only if the two tokens' blocks happen to run close in time, and the x-fastest dispatch order puts different tokens far apart. Measured launch times (22 / 46 / 54 us for Y = 20 / 40 / 50 gate-up)
+scale with the pair count, which is what a bytes-per-pair kernel does.
+**Lever:** a dedupe kernel, grid over the window's *distinct* experts (one block per expert row-block), each block reading the expert's weights once and dotting them with every token that
+selected it (<= 5 accumulators), as Strata's `*_multi` kernels do. Needs an expert -> token-mask list per layer (the `moe_cache_resolve` pass already walks the ids). Ceiling: pairs/distinct ~ 1.4-1.5x
+fewer weight bytes on the 2.67 ms/token of `mul_mat_vec_q_moe`, i.e. up to ~0.8-0.9 ms/token (~7%); less for width 2-3 windows, nothing for single tokens.
+Next measurement (partly answered above): how many distinct experts per layer a width-5 window touches (~25-30 of 40 pairs) versus pairs, and what share of `mul_mat_vec_q_moe` time that duplication costs.
+
+**Experiment 3: expert-dedupe MoE kernel (2026-12-13, `LLAMA_MOE_DEDUPE=1`, `mul_mat_vec_q_moe_dd` in `mmvq.cu`, patch at `~/tmp/llama-ab/moe-dedupe-experiment.patch`, reverted):**
+one warp per (channel, token) pair as before; a pair whose expert an earlier pair already selected exits at once; the first pair of an expert computes it for *every* token that selected it
+(up to 8 accumulators), so the weights come from memory once. `test-backend-ops` MUL_MAT_ID (470 multi-token quantized cases), `_FUSION` and `_SHARED` all pass, so it is numerically right.
+In the model (MTP `code`, 3 servers each, interleaved): baseline 77.2 / 78.6 / 84.6 t/s, dedupe **51.9 / 59.1 / 58.2 (-30%)**, average draft depth 3.4 -> 2.9 (the `LLAMA_SPEC_ADAPT` controller
+shortens drafts when verification gets slower). **The premise was wrong: `mul_mat_vec_q_moe` at these sizes is not bytes-bound.** Collapsing duplicate pairs halves the warps in flight on the
+distinct experts and serialises the sharing tokens inside one warp (up to 5x the dot work per warp, so a long tail), and the dots (Q2_0 especially, compute-bound) did not get cheaper.
+The pairs-vs-distinct arithmetic (1.4-1.5x fewer bytes) said nothing about this. Duplicate reads cost ~nothing here, so the +1.7 ms/token routed-expert gap to Strata is not weight-read
+duplication; Strata's `native_gu_fused` / `native_down_lds` are faster per launch for other reasons (fused gate+up kernel with one pass, LDS-staged activations; not yet read).
+
+**Strata's expert kernels, read (2026-12-13; `iq_kernels.cu` `native_gu_fused_kernel` ~6970, `native_down_lds_kernel` ~6675).** Also a correction of my type mapping: by grid size, llama's
+**gate/up** are the `true` (fusion) launches at grid 10240 (640 rows: IQ3_S 21 / IQ2_S 22 / IQ2_XS 17 / IQ4_NL), 56-125 us per layer at Y = 20-50, and the **down** are the 40960 ones (2560 rows: Q2_0 42, IQ4_NL), 22-54 us.
+So the expensive launch is the IQ gate/up, ~2.3x the Q2_0 down for ~2.8x the bytes.
+What Strata does differently:
+1. **Grouped by expert**: grid.y = the window's distinct experts (`grp_ptr`, `grp_start`, `ent_tok`: the tokens that selected each), grid.x = 32-row tiles; one block (8 warps) per (expert, tile).
+2. **Decode once, apply to every token**: a warp takes a gate row and an up row, loads and *decodes the weights into registers once* (`Split<TG>::load`), then `Split<TG>::apply` runs the int8 dot against each of up to 4 tokens'
+   activations (`NTC`). The IQ decode (grid gather + sign expansion) is the expensive part of an IQ dot; ggml's `vec_dot_q_cuda` fuses decode and dot, so a token-per-warp kernel decodes the same weights once per token.
+3. **Grids staged in LDS**: the IQ2_XXS/XS/S and IQ3_XXS/S lookup tables (and sign masks) are copied into shared memory at block start (`sgrid`), where ggml reads `iq*_grid` from global memory per 8 weights.
+4. **Gate and up rows in one warp** (shared activation reads), activations staged in LDS (`sx_raw`), pre-quantised once per layer.
+5. Persistent per-card variants (`NT512`, `SUB16_64` for RDNA23: 16-lane sub-warp dual rows), i.e. a lot of tuning.
+This also explains the failed dedupe experiment: my kernel merged tokens per expert but still ran `vec_dot_q_cuda` per token (decode repeated), serialised in one warp, and kept the grid in global memory, so it
+removed parallelism without removing the decode work. **What to try instead, in order of effort:** (a) stage the IQ grids in LDS in `mul_mat_vec_q_moe` (a small, local change; Strata's `stage_iq*` helpers are the reference);
+(b) a decode-once / apply-per-token split for the IQ vec-dots used by the dedupe kernel.
+
+**Experiment 4: IQ lookup tables in LDS (2026-12-13, `LLAMA_MOE_LDSGRID=8`, patch at `~/tmp/llama-ab/moe-ldsgrid-experiment.patch`, reverted):** `mul_mat_vec_q_moe` with the IQ3_S / IQ2_XS / IQ2_S grids copied
+into shared memory at block start (grid-parameterised copies of the three vec-dots in `vecdotq.cuh`, 8 rows per block to amortise the copy). `test-backend-ops` MUL_MAT_ID (all 42 iq3_s/iq2_xs/iq2_s cases), `_FUSION`, `_SHARED` pass.
+A/B in the model (MTP `code`, 3 servers each, interleaved): baseline 82.6 / 78.5 / 79.5 t/s, LDS grids 79.1 / 77.2 / 77.7: **no gain (-2.7%, inside the spread)**, hit rate and accept rates unchanged.
+So the global-memory table gathers are not the cost of the IQ gate/up launches either (the tables are small and stay in L1/L2). Of Strata's differences that leaves: decode once and apply to every token of the group
+(`Split<TG>::load` / `apply`), the expert-grouped grid, and gate+up in one warp. Three kernel experiments (dedupe -30%, LDS grids ~0) say the MoE kernels are decode/ALU-bound, so only the decode-once split
+would change the arithmetic; it is the large change (a load/apply split of every IQ and Q2_0 vec-dot used for experts).
+
+## Strata decode switches, one off at a time (2026-12-13, `~/tmp/strata-sweep/sweep25.sh`, Strata MTP `strata-swift-iq3_xxs-mtp.json`, `code` prompt, 3 requests per arm, decode t/s median)
+
+Strata on gfx1100 turns on 24 "exact" decode switches, 11 matrix-core prompt/MoE switches and 8-bit hyper-connection weights by default (its start-up log lists them; `docs/STRIX_HALO.md` section 4,
+`engine/include/strata/core/gfx11_extra.hpp`). Each arm below changes one in a temp copy of the config. Baselines 112.6 (start) and 105.8 (end): the noise is about +-3-4%.
+
+| arm | median t/s | vs baseline (~109) |
+|---|---|---|
+| baseline a / b | 112.6 / 105.8 | |
+| **all gfx11 defaults off** (`STRATA_GFX11_DEFAULTS=0`, also turns off HC_Q8 and the matrix-core set) | **82.3** | **-25%** |
+| `STRATA_SMALL_UNR=0` | 98.7 | -10% |
+| `STRATA_LFUSE=0` (fewer launches around the shared expert and KV append) | 100.0 | -8% |
+| `STRATA_MMVF_ROWS=0` (4-row BF16 GEMV) | 101.3 | -7% |
+| `STRATA_EXPERT_V2=0` (grouped decode experts, IQ3_S / IQ4_NL) | 101.9 | -7% |
+| `STRATA_QFUSE=0` | 102.5 | -6% |
+| `STRATA_TSUM=0` (single-butterfly warp sums) | 103.3 | -5% |
+| `STRATA_GR_Q32_G=1` (default 2) | 103.7 | -5% |
+| `STRATA_GR_Q8_PFS=0` | 103.8 | -5% |
+| `STRATA_HC_Q8=0` (bf16 HC read) | 105.0 (105.0 / 105.6 / 104.4, tight) | -4% |
+| `STRATA_HEAD_MIX_MULTI=0` | 105.4 | -3% |
+| `STRATA_EXPDEC=0` | 106.7 | -2% |
+| `STRATA_EXPERT_V2K=0` | 107.5 | -2% |
+
+Reading: **no single switch explains Strata's lead; every one is a small win (0-10%, most inside the noise) and together they are 25%** (the bulk-off arm also removes HC_Q8 and the matrix-core set).
+That matches the launch-count and kernel-time gaps measured above: Strata's speed is many tuned kernels, not one trick. `STRATA_HC_Q8` is worth ~4% (~0.4 ms/token) in Strata's own kernels, against +1.5% (noise)
+for our q8 experiment, so HC precision is a real but small lever. `EXPDEC` / `EXPERT_V2K` (the activation/codebook staging that sits on top of the decode-once expert kernels) are worth ~2% each; the
+decode-once grouped architecture they build on is not toggleable (so its value is not measured here; it is the part of `native_gu_fused` we lack).
+Hit rate is unchanged by every single switch (87-89%); bulk-off raises it to 92.5% only because a slower engine gets longer windows to adapt.
+
+### What the switch sweep says about the gap, and how to judge a port (2026-12-13)
+
+**The sweep accounts for the gap.** Strata with every gfx11 default off decodes at ~82 t/s on this card, MTP `code` prompt; llama on the same prompt is at ~80 (77-84 across sweeps 21-24). With its defaults on Strata is at ~109.
+So the 24 + 11 tuned switches (plus 8-bit HC weights) are worth ~27 t/s, about the whole distance between the two engines. Caveats: the all-off arm also turns off the matrix-core set and HC_Q8, which are not all
+decode-relevant, and two different engines landing on the same number does not prove the same causes (llama has its own overheads, e.g. the 13 syncs/token and the host round trip, and some of Strata's switches
+may buy things llama already has). But it removes the need for a separate explanation: **llama looks like "Strata minus its per-kernel tuning", and the cache, the miss path and the hit rate are not what separates them.**
+
+**Each switch is a calibration for a port.** Strata's own per-switch loss is what the equivalent work should be worth in llama, so an experiment that moves far less has probably not reproduced what Strata does:
+
+| experiment (llama) | result | Strata's equivalent | reading |
+|---|---|---|---|
+| q8_0 HC weights, custom `mmvf` kernel | +1.5% (noise) | `STRATA_HC_Q8` off: -4% (tight: 105.0 / 105.6 / 104.4) | We got a quarter to a half of it. Missing: Strata's `gr_*` kernels read the 8-bit weights with their own K split and activation staging; ours is a pair-per-step loop that re-reads the scale and runs at the latency floor. The bytes saved are real, the kernel did not turn them into time. |
+| HC as q8_0 through generic `mmvq` (flawed run) | -6% (leaked bf16 copy + extra quantize launch) | same | A wrong kernel and a wrong allocation, not evidence against the idea. |
+| IQ grids in LDS (`MOE_LDSGRID`) | ~0% (-2.7%, noise) | `EXPDEC` / `EXPERT_V2K` off: -2% each | Consistent: staging alone was never the lever, Strata's win is small too. |
+| dedupe MoE kernel (`MOE_DEDUPE`) | -30% | `EXPERT_V2` (grouped decode experts) off: -7% | Opposite sign: our version removed parallelism and kept the per-token decode; Strata's decodes once per block and applies to the group. A port that is slower than the baseline has the structure wrong. |
+| (not run) fewer launches around the shared expert / KV append | | `LFUSE` off: -8% | The next cheapest candidate. |
+| (not run) 4-row BF16 GEMV | | `MMVF_ROWS` off: -7% | llama's `mul_mat_vec_f` is 300 launches/token; this is the matching piece. |
+| (not run) loop unrolling in the small kernels | | `SMALL_UNR` off: -10% | The largest single switch, and a one-line kind of change in Strata (check what it is before porting). |
+
+Rule of thumb for the next ports: **do the Strata switches first as the specification** (the toggle gives the target gain and the exact behaviour to read), implement the llama side, and A/B against that target; a result far under it means
+the port missed something (usually the kernel structure, as in both experiments above), a result near it is done. Each port should be judged against these numbers, not against zero.
+
 ## Open
 
 0. ~~Overlap the swap uploads with the next graph~~ already done (own stream); the profiled gap is mostly the profiler's own overhead. First, an unprofiled measure of the GPU idle time at the token boundary.
@@ -329,6 +543,13 @@ accounting artifact; the real gap is smaller by an unknown amount (needs Strata 
 
 ## Log
 
+- 2026-12-13: Strata switch sweep: all gfx11 defaults off -25%; single switches each 2-10% (SMALL_UNR, LFUSE, MMVF_ROWS, EXPERT_V2 largest); HC_Q8 ~4%. Death by a thousand tuned kernels.
+- 2026-12-13: IQ grids in LDS for the MoE kernel: no gain (-2.7%, noise). Reverted, patch kept. Remaining difference to Strata's expert kernels: decode once / apply per token.
+- 2026-12-13: expert-dedupe MoE kernel: correct but -30% (premise "bytes-bound with duplicate reads" is wrong; the kernel is compute/latency-bound at these sizes). Reverted, patch kept.
+- 2026-12-13: q8_0 HC weights through a custom mmvf kernel (fixed A/B): +1.5%, noise; the earlier -6% was a flawed experiment (leaked bf16 copy + generic mmvq). Reverted, patch kept.
+- 2026-12-13: HC projections as q8_0 weights: ~6% slower (extra quantize launch per matvec, already bandwidth-bound in bf16); reverted. The lever is fusion, not precision.
+- 2026-12-13: current-build MTP profile pair: llama 13.3 ms/token of kernels vs Strata 10.0; 1,580 vs 1,115 launches/token; hit rate 96.3 vs 94.5% (rows). The gap is kernel work + launches + host gaps, not the cache.
+- 2026-12-13: hit rate on one basis (rows): MTP llama 88.4 vs Strata 88.6 (re-run; the 94.5 was stale), no-spec 91.3-92.0 vs 91.2. Hit rate is not the MTP gap (104 vs ~80 t/s).
 - 2026-12-12: MTP expert overlap by depth (~38% adjacent, 0.24 vs token 0 at depth 4); half-life 128..16 no effect; swap floor 0..3 no gain (reverted); Strata swaps ~40/window.
 - 2026-12-12: MTP: exposed doorbell wait 1.33 ms/token (4.6 ms of a 41.6 ms round, 11%); backend sampling no effect; hit rate 83-87% vs Strata's 94.5%.
 - 2026-12-12: refuted: 13 syncs/token (9 are no-ops under 2 us). Strata has no per-token host round trip; llama's one costs ~0.4 ms/token after backend sampling (estimate).
