@@ -178,6 +178,8 @@ json server_slot_stats::to_json() const {
             {"misses", moe_misses},
             {"cpu",    moe_cpu},
             {"hit_rate", (double) moe_hits / moe_total},
+            // the same by rows (token-expert pairs), the way Strata's hit_rate counts; hit_rate counts distinct experts per layer lookup
+            {"hit_rate_rows", moe_now.rows_total > moe_begin.rows_total ? (double) (moe_now.rows_hit - moe_begin.rows_hit) / (double) (moe_now.rows_total - moe_begin.rows_total) : 0.0},
             // where the lookups went, as shares of all of them: hit_rate + upload_rate + cpu_rate = 1
             {"upload_rate", (double) moe_uploaded / moe_total},
             {"cpu_rate",    (double) moe_cpu / moe_total},

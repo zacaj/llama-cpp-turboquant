@@ -74,6 +74,7 @@ struct moe_cache_lru {
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
+    std::vector<int32_t> mult;  // [n_expert] how many of the plan's ids selected expert e (the rows of a token-expert pair, as Strata counts)
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
@@ -420,7 +421,10 @@ struct moe_cache_lru {
     // apply a lookup made on the device: the ids it looked up and the (expert, slot) fills it made, in order
     // the experts not cached after the fills were computed on the CPU, their number is n_cpu
     void replay(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, const int32_t * fills, int32_t n_fills,
-                size_t & n_hit, size_t & n_cpu) {
+                size_t & n_hit, size_t & n_cpu, size_t & n_row_hit) {
+        if (mult.empty()) {
+            mult.assign(n_expert, 0);
+        }
         if (++seen_gen == 0) {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
@@ -430,8 +434,10 @@ struct moe_cache_lru {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
+                mult[ids[i]] = 0;
                 uniq.push_back(ids[i]);
             }
+            mult[ids[i]]++;
         }
         int32_t * slots = slot_map[il];
         for (int32_t e : uniq) {
@@ -459,6 +465,17 @@ struct moe_cache_lru {
             move(slots[e], class_of(make_key(il, e)));
         }
         n_hit = uniq.size() - std::min<size_t>(uniq.size(), n_fills + n_cpu);
+        // the same by rows (token-expert pairs): the rows of the experts that missed or were filled are the misses
+        size_t row_miss = 0;
+        for (int32_t e : uniq) {
+            if (slots[e] >= n_slots) {
+                row_miss += mult[e];
+            }
+        }
+        for (int32_t f = 0; f < n_fills; ++f) {
+            row_miss += mult[fills[2*f + 0]];
+        }
+        n_row_hit = n_ids - std::min(n_ids, row_miss);
         clock[il] += n_tokens;
     }
 };
@@ -740,6 +757,8 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
+        size_t rows_hit   = 0; // hits and lookups by rows (token-expert pairs: an expert used by 3 tokens of a window counts 3 times), as Strata counts
+        size_t rows_total = 0; // (the host path, ubatch > 8, counts distinct experts here)
     };
 
     // LLAMA_MOE_CACHE_SWAPS: between graphs with device lookups, up to this many experts that the CPU computed are
@@ -2018,7 +2037,8 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
             }
             size_t n_hit = 0;
             size_t n_cpu = 0;
-            g.lru.replay((int32_t) il, lids, n_ids, n_ids/n_expert_used, fills, n_fills, n_hit, n_cpu);
+            size_t n_row_hit = 0;
+            g.lru.replay((int32_t) il, lids, n_ids, n_ids/n_expert_used, fills, n_fills, n_hit, n_cpu, n_row_hit);
             size_t expert_bytes = 0;
             for (const ggml_tensor * w : l.experts) {
                 expert_bytes += w->nb[2];
@@ -2026,6 +2046,8 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
             stats_small.hits   += n_hit;
             stats_small.misses += n_fills + n_cpu;
             stats_small.cpu    += n_cpu;
+            stats_small.rows_hit   += n_row_hit;
+            stats_small.rows_total += n_ids;
             stats_small.bytes  += n_fills*expert_bytes;
         }
     }
@@ -2321,6 +2343,8 @@ struct llama_moe_cache_fork final : llama_moe_cache_impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        st.rows_hit   += n_hit;
+        st.rows_total += n_hit + fills.size() + cpu.size();
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
@@ -2368,6 +2392,8 @@ llama_moe_cache_fork::counters llama_moe_cache_fork::get_counters() const {
         c.misses += st->misses;
         c.cpu    += st->cpu;
         c.upload_bytes += st->bytes;
+        c.rows_hit   += st->rows_hit;
+        c.rows_total += st->rows_total;
     }
     c.gpu_wait_ns = pimpl->gpu_wait_ns.load();
     c.gpu_waits   = pimpl->gpu_waits.load();

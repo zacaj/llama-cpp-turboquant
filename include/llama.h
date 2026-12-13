@@ -1763,6 +1763,8 @@ extern "C" {
         uint64_t cache_bytes; // the device memory of the cache itself (the expert slots, all devices), fixed once allocated
         uint64_t gpu_wait_ns; // time the device spent waiting for the CPU's answers (the merge kernels), summed over layers and graphs
         uint64_t gpu_waits;   // how many layers waited, as recorded (a wait is recorded at the layer's next doorbell)
+        uint64_t rows_hit;    // hits by rows (token-expert pairs), as Strata counts them; hits / misses are distinct experts per layer lookup
+        uint64_t rows_total;  // lookups by rows
     };
     LLAMA_API struct llama_moe_cache_stats llama_moe_cache_get_stats(const struct llama_context * ctx);
 

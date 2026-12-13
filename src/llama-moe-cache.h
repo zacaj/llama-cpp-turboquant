@@ -66,6 +66,8 @@ public:
         uint64_t swap_bytes   = 0;
         uint64_t gpu_wait_ns  = 0; // time the device waited for CPU answers (merge kernels), summed over layers
         uint64_t gpu_waits    = 0;
+        uint64_t rows_hit     = 0; // hits and lookups counted by rows (token-expert pairs), as Strata does; hits/misses count distinct experts
+        uint64_t rows_total   = 0;
     };
     virtual counters get_counters() const { return {}; }
 
