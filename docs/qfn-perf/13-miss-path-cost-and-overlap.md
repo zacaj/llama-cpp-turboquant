@@ -525,6 +525,33 @@ may buy things llama already has). But it removes the need for a separate explan
 Rule of thumb for the next ports: **do the Strata switches first as the specification** (the toggle gives the target gain and the exact behaviour to read), implement the llama side, and A/B against that target; a result far under it means
 the port missed something (usually the kernel structure, as in both experiments above), a result near it is done. Each port should be judged against these numbers, not against zero.
 
+## Three-way kernel comparison: llama, Strata with its switches off, Strata with them on (2026-12-13, the same 150-token window, `smtp-off` = `STRATA_GFX11_DEFAULTS=0`)
+
+Per generated token (profiled; the unprofiled decode is llama ~80 t/s = 12.5 ms, Strata off ~82 = 12.2 ms, Strata on ~109 = 9.2 ms):
+
+| | llama | Strata off | Strata on |
+|---|---|---|---|
+| GPU busy (kernels) | 13.3 ms | 11.7 | 10.0 |
+| kernels launched | 1,580 | 1,176 | 1,115 |
+| HC (llama: bf16 HC matvecs + `dsv4_hc_*`; Strata `gr_*`) | ~2.8 | 2.00 | 1.49 |
+| routed experts + routing | ~3.9 | 2.41 | 2.28 |
+| dense matvecs (incl. LM head) | ~4.4 | 3.93 | 3.86 |
+| doorbell / plumbing (llama: inside `merge`/`resolve`) | (in experts) | 1.79 | 0.84 |
+| norms, elementwise, quant, GDN, attention | ~2.2 | ~1.8 | ~1.9 |
+
+(Strata's on-vs-off kernel deltas: `fetch_blobs_kernel` 1.01 -> 0.07 ms/token (-0.94), `native_mmvq_multi` 2.33 -> 0.59 replaced by `rdna_kq` / `rdna_q6k` in the on build, the gr_* family 2.00 -> 1.49 with launches 153 -> 109,
+`native_gu_multi` + `native_down_multi` -> `native_gu_fused`; the dense total does not change, so the switches' 1.7 ms of kernel time is plumbing (0.95) and HC (0.5) and the rest.)
+
+**What this says about where llama is still slow**
+1. **Routed experts are structural, not tuning.** Strata *with every switch off* is already at 2.41 ms/token (and 2.28 on) against llama's ~3.9: its grouped decode-once expert kernels (`native_gu_multi` / `native_down_multi` exist in the off build too) are the whole difference. This is the ~1.5 ms/token item, and the LDS-grid and dedupe experiments did not touch it because neither decodes once.
+2. **HC is half structure, half tuning.** llama ~2.8 vs Strata off 2.00 (structure: Strata's read is 3 kernels per module `gr_norm_split` / `gr_down_staged` / `gr_up_multi`, llama's is norm + 2-3 bf16 matvecs + `dsv4_hc_pre/post` with ~300 launches/token) and Strata on 1.49 (8-bit weights, `gr_*_q8`, the K split: -0.5). Our q8 experiment attacks only the second part.
+3. **Dense matvecs: ~+0.5 ms/token, not a switch effect** (3.93 off / 3.86 on vs ~4.4); the dense path is the same total in both Strata builds, so this is kernel quality (and the 248K LM head, 0.9-1.1 ms/token in both engines), not fusion.
+4. **Plumbing is the visible effect of the switches** (1.79 -> 0.84): the miss/doorbell machinery (`fetch_blobs`, copies) is cheap in the tuned build. llama pays the equivalent inside `moe_weighted_reduction_merge` / `moe_cache_resolve` (0.9 ms/token, kernel time only) plus the host gaps.
+5. **Host gaps are on top of the kernel time**: ~4.8 ms/token idle in Strata's profiled window against ~10.4 in llama's (profiling inflates llama's; the unprofiled gap is ~2-3 ms/token: the token-boundary round trip and the 13 syncs).
+Rough budget to Strata-on (~3.3 ms/token of busy time): experts 1.0-1.6, HC 1.3, dense 0.5, other 0.3 (sum ~3.1-3.7); the host-gap part (~1.5-2 ms/token) is separate.
+
+**Caveat on the sweep table**: `STRATA_SMALL_UNR` has no HIP effect on this card (`mmvf_fast_bit()` returns 0 under `__HIPCC__`; bit 1 needs `q4_opt_enabled`), so its -10% was noise: single-arm deltas of 5-10% are ordering hints only (samples within an arm span 95-119 t/s); the all-off arm (-25%) and the profile comparison above are the reliable numbers.
+
 ## Open
 
 0. ~~Overlap the swap uploads with the next graph~~ already done (own stream); the profiled gap is mostly the profiler's own overhead. First, an unprofiled measure of the GPU idle time at the token boundary.

@@ -9,14 +9,17 @@
 //
 // Phase 1 (this implementation):
 //   The ggml KV tensor lives on GPU at a reduced size (pool_cells instead of kv_size).
-//   A pinned host mirror shadows the pool so data can survive eviction later.
+//   A host mirror shadows the pool so data can survive eviction later.
 //   The cell allocator's kv_size = pool_cells, so context is limited to pool_cells.
 //   After each graph compute, dirty pages are written back to the host mirror.
 //
-// Phase 2 (future):
-//   When context exceeds pool_cells, evicted pages live in the host mirror.
-//   Before attention, a gather buffer in VRAM is filled from pool + host.
-//   get_k()/get_v() return views of the gather buffer.
+// Phase 2 (future, see docs/kv-streaming.md):
+//   The sketched "gather the whole spilled prefix before attention" plan is
+//   not what we should build: for indexer/QSA models attention only reads the
+//   top_k blocks per step, so the gather should be selection-driven with CLOCK
+//   eviction, zero-copy from pinned host memory (Strata's design). Phase 1 is
+//   kept as scaffolding; the gather path is replaced, not completed.
+//   (Phase 1's mirror here is also plain malloc, not pinned - see docs.)
 
 struct llama_kv_stream {
     static constexpr uint32_t PAGE_SIZE = 256;
