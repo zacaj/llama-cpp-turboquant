@@ -667,6 +667,7 @@ static __global__ void kv_stream_write_kernel(
         const int32_t  * __restrict__ page_table,
         const int64_t rows_stride, const int64_t pool_stride, const int64_t host_stride,
         const int64_t n_words, const int32_t n_cells, const int32_t page_cells) {
+    ggml_cuda_pdl_sync();
     const int64_t i    = blockIdx.x;
     const int64_t cell = cells[i];
     if (cell < 0 || cell >= n_cells) {
@@ -744,6 +745,198 @@ static void ggml_cuda_internal_kv_stream_stage(ggml_backend_cuda_context & ctx, 
     CUDA_CHECK(cudaMemcpyAsync(dst->data, host, ggml_nbytes(dst), cudaMemcpyHostToDevice, ctx.stream()));
 }
 
+// KV streaming resolve (llama-kv-stream.h): before attention, make every page named by the row lists (src0, I32 cell
+// ids, -1 = padding) resident in the VRAM pools (src1 K, src2 V), and return the lists as pool rows. src3 is the I32
+// residency map: page_table[n_pages], slot_page, slot_stamp, slot_ref, miss_page, miss_slot [n_slots each], ctl[16].
+// The kernels run in order on one stream: begin, mark, evict (one thread: CLOCK second chance), copy, remap.
+#define KV_PAGE 4
+#define KV_CTL_INTS 16
+
+struct kv_stream_map_ptrs {
+    int32_t * page_table;
+    int32_t * slot_page;
+    int32_t * slot_stamp;
+    int32_t * slot_ref;
+    int32_t * miss_page;
+    int32_t * miss_slot;
+    int32_t * ctl; // epoch, hand, misses of this call, overflow, then u64 misses (4), lookups (6), calls (8)
+    int32_t   n_slots;
+};
+
+static __global__ void kv_stream_begin_kernel(kv_stream_map_ptrs m) {
+    ggml_cuda_pdl_sync();
+    m.ctl[0] += 1;
+    m.ctl[2]  = 0;
+    *(uint64_t *) (m.ctl + 8) += 1;
+}
+
+static __global__ void kv_stream_mark_kernel(kv_stream_map_ptrs m, const int32_t * cells, int64_t n) {
+    ggml_cuda_pdl_sync();
+    const int32_t epoch = m.ctl[0];
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        const int32_t cell = cells[i];
+        if (cell < 0) {
+            continue;
+        }
+        const int32_t page = cell/KV_PAGE;
+        const int32_t slot = atomicCAS(&m.page_table[page], -1, -2); // claim a missing page once
+        if (slot == -1) {
+            const int32_t k = atomicAdd(&m.ctl[2], 1);
+            if (k < m.n_slots) {
+                m.miss_page[k] = page;
+            } else {
+                m.ctl[3] = 1;
+            }
+        } else if (slot >= 0) {
+            m.slot_stamp[slot] = epoch;
+            m.slot_ref[slot]   = 1;
+        }
+    }
+}
+
+static __global__ void kv_stream_evict_kernel(kv_stream_map_ptrs m) {
+    ggml_cuda_pdl_sync();
+    const int32_t epoch  = m.ctl[0];
+    const int32_t n_miss = m.ctl[2] < m.n_slots ? m.ctl[2] : m.n_slots;
+
+    int32_t hand  = m.ctl[1];
+    int64_t tries = 2*(int64_t) m.n_slots + n_miss;
+    for (int32_t i = 0; i < n_miss; i++) {
+        const int32_t page = m.miss_page[i];
+        int32_t slot = -1;
+        while (tries-- > 0) {
+            const int32_t s = hand;
+            hand = hand + 1 == m.n_slots ? 0 : hand + 1;
+            if (m.slot_stamp[s] == epoch) {
+                continue; // used by this call
+            }
+            if (m.slot_ref[s]) {
+                m.slot_ref[s] = 0;
+                continue;
+            }
+            slot = s;
+            break;
+        }
+        m.miss_slot[i] = slot;
+        if (slot < 0) {
+            m.ctl[3] = 1;
+            m.page_table[page] = -1;
+            continue;
+        }
+        const int32_t old = m.slot_page[slot];
+        if (old >= 0) {
+            m.page_table[old] = -1;
+        }
+        m.slot_page[slot]  = page;
+        m.page_table[page] = slot;
+        m.slot_stamp[slot] = epoch;
+        m.slot_ref[slot]   = 1;
+    }
+    m.ctl[1] = hand;
+    *(uint64_t *) (m.ctl + 4) += n_miss;
+}
+
+// one block per missed page: its cells' K and V rows from the host store (device pointers) into the slot
+static __global__ void kv_stream_fill_kernel(
+        kv_stream_map_ptrs m,
+        const uint32_t * host_k, uint32_t * pool_k, int64_t kw, int64_t k_stride,
+        const uint32_t * host_v, uint32_t * pool_v, int64_t vw, int64_t v_stride,
+        int64_t n_cells) {
+    ggml_cuda_pdl_sync();
+    const int32_t i = blockIdx.x;
+    if (i >= m.ctl[2] || i >= m.n_slots) {
+        return;
+    }
+    const int32_t slot = m.miss_slot[i];
+    if (slot < 0) {
+        return;
+    }
+    const int64_t cell0 = (int64_t) m.miss_page[i]*KV_PAGE;
+    for (int64_t w = threadIdx.x; w < KV_PAGE*(kw + vw); w += blockDim.x) {
+        const bool    is_v = w >= KV_PAGE*kw;
+        const int64_t wl   = is_v ? w - KV_PAGE*kw : w;
+        const int64_t n_w  = is_v ? vw : kw;
+        const int64_t c    = wl/n_w;
+        if (cell0 + c >= n_cells) {
+            continue;
+        }
+        const int64_t src = (cell0 + c)*n_w + wl%n_w;
+        const int64_t dst = ((int64_t) slot*KV_PAGE + c)*(is_v ? v_stride : k_stride) + wl%n_w;
+        if (is_v) {
+            pool_v[dst] = host_v[src];
+        } else {
+            pool_k[dst] = host_k[src];
+        }
+    }
+}
+
+static __global__ void kv_stream_remap_kernel(const int32_t * page_table, const int32_t * cells, int32_t * rows, int64_t n) {
+    ggml_cuda_pdl_sync();
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int32_t cell = cells[i];
+    const int32_t slot = cell < 0 ? -1 : page_table[cell/KV_PAGE];
+    rows[i] = slot < 0 ? -1 : slot*KV_PAGE + cell%KV_PAGE;
+}
+
+static bool ggml_cuda_internal_kv_stream_resolve_supported(const ggml_tensor * op) {
+    return op->type == GGML_TYPE_I32 && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
+        op->src[1] != nullptr && op->src[2] != nullptr && op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 &&
+        ggml_row_size(op->src[1]->type, op->src[1]->ne[0]) % 4 == 0 &&
+        ggml_row_size(op->src[2]->type, op->src[2]->ne[0]) % 4 == 0;
+}
+
+static void ggml_cuda_internal_kv_stream_resolve(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * cells  = dst->src[0];
+    const ggml_tensor * pool_k = dst->src[1];
+    const ggml_tensor * pool_v = dst->src[2];
+    const ggml_tensor * map    = dst->src[3];
+
+    const int32_t * params = (const int32_t *) dst->op_params + GGML_INTERNAL_OP_PARAMS;
+    const int32_t n_slots = params[0];
+    const uint32_t * host_k;
+    const uint32_t * host_v;
+    memcpy(&host_k, params + 1, sizeof(host_k));
+    memcpy(&host_v, params + 3, sizeof(host_v));
+
+    const int64_t n_pages = map->ne[0] - 5*(int64_t) n_slots - KV_CTL_INTS;
+    int32_t * base = (int32_t *) map->data;
+    kv_stream_map_ptrs m;
+    m.page_table = base;
+    m.slot_page  = base + n_pages;
+    m.slot_stamp = m.slot_page  + n_slots;
+    m.slot_ref   = m.slot_stamp + n_slots;
+    m.miss_page  = m.slot_ref   + n_slots;
+    m.miss_slot  = m.miss_page  + n_slots;
+    m.ctl        = m.miss_slot  + n_slots;
+    m.n_slots    = n_slots;
+
+    const int64_t n  = ggml_nelements(cells);
+    const int64_t kw = ggml_row_size(pool_k->type, pool_k->ne[0])/4;
+    const int64_t vw = ggml_row_size(pool_v->type, pool_v->ne[0])/4;
+    const int64_t n_cells = n_pages*KV_PAGE;
+
+    GGML_ASSERT(ggml_is_contiguous(cells) && ggml_is_contiguous(dst));
+
+    const int block_size = 256;
+    const int n_blocks   = (int) std::min<int64_t>((n + block_size - 1)/block_size, 65535);
+    const int n_fill     = (int) std::min<int64_t>(n, n_slots);
+
+    ggml_cuda_kernel_launch(kv_stream_begin_kernel, ggml_cuda_kernel_launch_params(1, 1, 0, ctx.stream()), m);
+    ggml_cuda_kernel_launch(kv_stream_mark_kernel, ggml_cuda_kernel_launch_params(n_blocks, block_size, 0, ctx.stream()),
+            m, (const int32_t *) cells->data, n);
+    ggml_cuda_kernel_launch(kv_stream_evict_kernel, ggml_cuda_kernel_launch_params(1, 1, 0, ctx.stream()), m);
+    ggml_cuda_kernel_launch(kv_stream_fill_kernel, ggml_cuda_kernel_launch_params(n_fill, block_size, 0, ctx.stream()),
+            m,
+            host_k, (uint32_t *) pool_k->data, kw, (int64_t) (pool_k->nb[1]/4),
+            host_v, (uint32_t *) pool_v->data, vw, (int64_t) (pool_v->nb[1]/4),
+            n_cells);
+    ggml_cuda_kernel_launch(kv_stream_remap_kernel, ggml_cuda_kernel_launch_params(n_blocks, block_size, 0, ctx.stream()),
+            (const int32_t *) m.page_table, (const int32_t *) cells->data, (int32_t *) dst->data, n);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -754,6 +947,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_kv_stream_write", ggml_cuda_internal_kv_stream_write_supported, ggml_cuda_internal_kv_stream_write },
     { "ggml_internal_kv_stream_stage", ggml_cuda_internal_kv_stream_stage_supported, ggml_cuda_internal_kv_stream_stage },
+    { "ggml_internal_kv_stream_resolve", ggml_cuda_internal_kv_stream_resolve_supported, ggml_cuda_internal_kv_stream_resolve },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },

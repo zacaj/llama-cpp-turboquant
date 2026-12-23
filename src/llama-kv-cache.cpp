@@ -64,23 +64,30 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 
 llama_kv_cache::~llama_kv_cache() {
+    verify_kv_stream();
+}
+
+void llama_kv_cache::verify_kv_stream() const {
     // the fit pass builds no_alloc caches, whose tensors have no storage
     if (!kv_stream_state || !getenv("LLAMA_KV_STREAM_VERIFY") || layers.empty() || !layers[0].k->buffer || !layers[0].k->data) {
         return;
     }
-    uint64_t diff = 0, used = 0, total = 0;
+    uint64_t diff = 0, used = 0;
     for (uint32_t il = 0; il < layers.size(); il++) {
         for (bool is_v : { false, true }) {
-            ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
             uint32_t n_diff = 0, n_used = 0;
-            kv_stream_state->compare(il, is_v, t, t->ne[1], n_diff, n_used); // the pool: the first cells
-            diff  += n_diff;
-            used  += n_used;
-            total += t->ne[1];
+            kv_stream_state->compare(il, is_v, is_v ? layers[il].v : layers[il].k, n_diff, n_used);
+            diff += n_diff;
+            used += n_used;
         }
     }
-    LLAMA_LOG_WARN("%s: KV streaming verify: %llu rows compared, %llu written, %llu differ between host store and VRAM\n",
-            __func__, (unsigned long long) total, (unsigned long long) used, (unsigned long long) diff);
+    const auto c = kv_stream_state->read_counters(0);
+    if (c.calls == 0 && used == 0) {
+        return; // nothing since the last clear
+    }
+    LLAMA_LOG_WARN("%s: KV streaming verify: %llu resident rows compared, %llu differ between host store and VRAM; "
+            "layer 0: %llu resolves, %llu pages loaded%s\n", __func__, (unsigned long long) used, (unsigned long long) diff,
+            (unsigned long long) c.calls, (unsigned long long) c.misses, c.overflow ? ", POOL OVERFLOW" : "");
 }
 
 void llama_kv_cache::set_kv_stream(std::unique_ptr<llama_kv_stream> stream) {
@@ -469,6 +476,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    verify_kv_stream(); // before the map and the rows are reset
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -1492,8 +1501,8 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
-    // streamed: cells below the pool size sit in the pool at their own row, beyond it the attended range is staged
-    if (kv_stream_state && n_kv > k->ne[1]) {
+    // streamed: the pool is paged, a reader by cell id gets the attended range staged from the host store
+    if (kv_stream_state) {
         GGML_ASSERT(ns == 1);
         ggml_tensor * staged = kv_stream_state->stage(ctx, ikv, k, n_kv, false);
         return ggml_view_4d(ctx, staged,
@@ -1523,7 +1532,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
-    if (kv_stream_state && n_kv > v->ne[1]) {
+    if (kv_stream_state) {
         GGML_ASSERT(ns == 1 && !v_trans);
         ggml_tensor * staged = kv_stream_state->stage(ctx, ikv, v, n_kv, true);
         return ggml_view_4d(ctx, staged,
@@ -1549,6 +1558,29 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
+        const slot_info & sinfo, ggml_tensor ** k, ggml_tensor ** v) const {
+    // prompts (a list per 8 tokens) attend to nearly everything: they are staged
+    if (!kv_stream_state || n_group != 1 || sinfo.s0 != sinfo.s1 || v_trans ||
+            !kv_stream_state->can_resolve(cells->ne[1], hparams.indexer_top_k/hparams.indexer_kpool, hparams.indexer_kpool)) {
+        return nullptr;
+    }
+
+    const int32_t ikv = map_layer_ids.at(il);
+
+    ggml_tensor * pk = layers[ikv].k;
+    ggml_tensor * pv = layers[ikv].v;
+
+    *k = ggml_view_4d(ctx, pk,
+            hparams.n_embd_head_k(il), hparams.n_head_kv(il), pk->ne[1], 1,
+            ggml_row_size(pk->type, hparams.n_embd_head_k(il)), pk->nb[1], pk->nb[2], 0);
+    *v = ggml_view_4d(ctx, pv,
+            hparams.n_embd_head_v(il), hparams.n_head_kv(il), pv->ne[1], 1,
+            ggml_row_size(pv->type, hparams.n_embd_head_v(il)), pv->nb[1], pv->nb[2], 0);
+
+    return kv_stream_state->resolve(ctx, ikv, cells, pk, pv);
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
@@ -3315,6 +3347,11 @@ ggml_type llama_kv_cache_context::type_v() const {
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
+        ggml_tensor ** k, ggml_tensor ** v) const {
+    return kv->resolve_kv(ctx, il, cells, n_group, sinfos[i_cur], k, v);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {

@@ -105,7 +105,7 @@ void llama_kv_stream::init_maps(ggml_backend_dev_t gpu) {
     // read one back: a map that does not round-trip would make every resolve read garbage
     std::vector<int32_t> chk(m_layout.n_ints(), 0x5a5a5a5a);
     ggml_backend_tensor_get(m_maps.back(), chk.data(), 0, chk.size()*sizeof(int32_t));
-    if (chk[m_layout.page_table()] != 0 || chk[m_layout.n_pages - 1] != -1 || chk[m_layout.slot_page()] != 0 ||
+    if (chk[m_layout.page_table()] != -1 || chk[m_layout.n_pages - 1] != -1 || chk[m_layout.slot_page()] != -1 ||
             chk[m_layout.ctl()] != 0 || chk[m_layout.n_ints() - 1] != 0) {
         throw std::runtime_error("--kv-resident-tokens: the residency map did not initialise correctly");
     }
@@ -115,12 +115,6 @@ void llama_kv_stream::reset_map() {
     // -1 everywhere (page_table, slot_page, miss lists), 0 for stamps, ref bits and the control block
     std::vector<int32_t> init(m_layout.n_ints(), 0);
     std::fill(init.begin() + m_layout.page_table(), init.begin() + m_layout.slot_stamp(), -1);
-    // until the resolve op lands, the cell allocator is capped at the pool, so every cell it hands out is resident:
-    // page i sits in slot i for good
-    for (uint32_t p = 0; p < m_layout.n_slots && p < m_layout.n_pages; p++) {
-        init[m_layout.page_table() + p] = p;
-        init[m_layout.slot_page()  + p] = p;
-    }
     std::fill(init.begin() + m_layout.miss_page(),  init.begin() + m_layout.ctl(),        -1);
 
     for (ggml_tensor * t : m_maps) {
@@ -168,24 +162,50 @@ ggml_tensor * llama_kv_stream::stage(ggml_context * ctx, uint32_t il, ggml_tenso
     return res;
 }
 
-void llama_kv_stream::compare(uint32_t il, bool is_v, ggml_tensor * pool, uint32_t n, uint32_t & n_diff, uint32_t & n_used) const {
+ggml_tensor * llama_kv_stream::resolve(
+        ggml_context * ctx, uint32_t il, ggml_tensor * cells, ggml_tensor * pool_k, ggml_tensor * pool_v) const {
+    ggml_tensor * args[] = { cells, pool_k, pool_v, m_maps[il] };
+    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, cells->ne[0], cells->ne[1], cells->ne[2], cells->ne[3],
+            args, 4, nullptr, 1, const_cast<char *>("ggml_internal_kv_stream_resolve"));
+
+    int32_t * params = res->op_params + GGML_INTERNAL_OP_PARAMS;
+    const int32_t n_slots = (int32_t) m_layout.n_slots;
+    void * hk = dev_k(il);
+    void * hv = dev_v(il);
+    memcpy(params + 0, &n_slots, sizeof(n_slots));
+    memcpy(params + 1, &hk, sizeof(hk));
+    memcpy(params + 3, &hv, sizeof(hv));
+
+    return res;
+}
+
+void llama_kv_stream::compare(uint32_t il, bool is_v, ggml_tensor * pool, uint32_t & n_diff, uint32_t & n_used) const {
     const auto & li = m_layer_infos[il];
     const size_t row = is_v ? ggml_row_size(li.type_v, li.n_embd_v) : ggml_row_size(li.type_k, li.n_embd_k);
     GGML_ASSERT(pool->nb[1] == row);
 
-    std::vector<uint8_t> vram((size_t) n*row);
+    std::vector<int32_t> slot_page(m_layout.n_slots);
+    ggml_backend_tensor_get(m_maps[il], slot_page.data(), m_layout.slot_page()*sizeof(int32_t),
+            slot_page.size()*sizeof(int32_t));
+    std::vector<uint8_t> vram((size_t) pool->ne[1]*row);
     ggml_backend_tensor_get(pool, vram.data(), 0, vram.size()); // synchronizes with the graph stream
     const uint8_t * host = (const uint8_t *) (is_v ? host_v(il) : host_k(il));
 
     n_diff = 0;
     n_used = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t * a = vram.data() + i*row;
-        if (std::any_of(a, a + row, [](uint8_t b) { return b != 0; })) {
-            n_used++;
+    for (uint32_t s = 0; s < m_layout.n_slots; s++) {
+        if (slot_page[s] < 0) {
+            continue;
         }
-        if (memcmp(a, host + i*row, row) != 0) {
-            n_diff++;
+        for (uint32_t c = 0; c < PAGE_CELLS; c++) {
+            const size_t cell = (size_t) slot_page[s]*PAGE_CELLS + c;
+            if (cell >= m_n_cells) {
+                break;
+            }
+            n_used++;
+            if (memcmp(vram.data() + (s*PAGE_CELLS + c)*row, host + cell*row, row) != 0) {
+                n_diff++;
+            }
         }
     }
 }

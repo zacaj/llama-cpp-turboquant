@@ -1142,8 +1142,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+
+    // a streamed cache loads the listed cells into its VRAM pool and renames them to pool rows
+    ggml_tensor * rows = sel_rows ? mctx_cur->resolve_kv(ctx0, il, sel_rows, sel->ne[1]/sel_rows->ne[1], &k, &v) : nullptr;
+    if (!rows) {
+        rows = sel_rows;
+        k    = mctx_cur->get_k(ctx0, il);
+        v    = mctx_cur->get_v(ctx0, il);
+    }
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
@@ -1160,7 +1168,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view

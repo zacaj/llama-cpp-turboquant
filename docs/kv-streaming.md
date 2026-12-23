@@ -249,3 +249,20 @@ compute-buffer tensor (decode and prompt alike until 4b).
 - 1024-cell pool, 2634-token prompt: greedy text identical to non-streaming.
 - code-25k (32.7k prompt), ctx 40960, 4096 resident: prefill 956 t/s (951 without streaming), decode 23.2 t/s (40.6):
   the per-token whole-prefix copy that 4b removes. MoE cache 11.98 vs 11.58 GiB.
+
+### Step 4b status (2026-12-23): resolve for one-token row lists
+
+Needs row-list flash attention, which upstream only has on NVIDIA; on RDNA3 it comes from upstream PR #35400 (commit
+`5bbaf06c1`). Without it the probe silently (one warning) falls back to the dense mask and resolve never runs: check the
+"N resolves" counter of the verify line.
+
+`ggml_internal_kv_stream_resolve` (mark, CLOCK evict, fill from host, remap) rewrites `sel_rows` to pool rows when
+`n_group == 1` and the lists are sure to fit: per list `2*(indexer_top_k/kpool) + kpool` pages (1028 for QFN, so
+`--kv-resident-tokens` >= 4352 for one token; several draft tokens need that times the count). Otherwise: staging.
+The server clears the cache after a request, so the verify compare also runs at every clear.
+
+- Greedy text identical to non-streaming (row lists on), 2.6k and 22.7k prompts; 0 differing rows.
+- code-25k, ctx 40960, 4352 resident: prefill 970 t/s, decode 35.1 (37.0 not streaming, 23.2 staging only); MoE cache
+  +0.4 GiB; ~94 pages loaded per step per layer.
+- Open: row lists without streaming measured 37.0 vs 40.6 t/s dense mask (not yet A/B'd on one build). MTP, parallel
+  slots and the CUDA build untested.

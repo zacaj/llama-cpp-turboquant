@@ -70,9 +70,20 @@ struct llama_kv_stream {
     // append to the graph: rows [0, n) of layer `il`'s host store, copied into a compute-buffer tensor of `pool`'s type
     ggml_tensor * stage(ggml_context * ctx, uint32_t il, ggml_tensor * pool, uint32_t n, bool is_v) const;
 
-    // debug (LLAMA_KV_STREAM_VERIFY=1): rows of [0, n) of the host store that differ from the VRAM tensor, and the
-    // rows of the tensor that are not all zero
-    void compare(uint32_t il, bool is_v, ggml_tensor * pool, uint32_t n, uint32_t & n_diff, uint32_t & n_used) const;
+    // whether n_groups row lists are sure to fit the pool: one list holds n_blocks picked blocks of `block` cells, which
+    // need not be page-aligned, and up to `block` tail cells. (the tensor is longer: padded to 256 with -1)
+    bool can_resolve(int64_t n_groups, int64_t n_blocks, int64_t block) const {
+        const int64_t pages = n_blocks*((block + PAGE_CELLS - 1)/PAGE_CELLS + 1) + block;
+        return n_groups*pages <= (int64_t) m_layout.n_slots;
+    }
+
+    // append to the graph: load the pages named by `cells` (I32 row lists) into the pools of layer `il`, evicting with
+    // CLOCK, and return the lists as pool rows
+    ggml_tensor * resolve(ggml_context * ctx, uint32_t il, ggml_tensor * cells, ggml_tensor * pool_k, ggml_tensor * pool_v) const;
+
+    // debug (LLAMA_KV_STREAM_VERIFY=1): the rows of the resident pages that differ from the host store (n_diff), and
+    // the number of rows compared (n_used)
+    void compare(uint32_t il, bool is_v, ggml_tensor * pool, uint32_t & n_diff, uint32_t & n_used) const;
 
     // host copy back to zero (with a cleared pool)
     void clear_host();

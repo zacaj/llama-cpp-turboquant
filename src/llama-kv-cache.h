@@ -212,6 +212,11 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // streamed caches, one-token row lists that fit the pool: append the resolve op and set k / v to the pool views.
+    // returns the lists as pool rows, or nullptr (use `cells` with get_k / get_v)
+    ggml_tensor * resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
+            const slot_info & sinfo, ggml_tensor ** k, ggml_tensor ** v) const;
+
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -279,6 +284,9 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
     void set_kv_stream(std::unique_ptr<llama_kv_stream> stream);
+
+    // debug (LLAMA_KV_STREAM_VERIFY=1): log the compare and the resolve counters
+    void verify_kv_stream() const;
 
     // cpy_k / cpy_v of a streamed cache: write the host store always and the slot if resident
     ggml_tensor * cpy_stream(ggml_context * ctx, ggml_tensor * pool, ggml_tensor * cur, ggml_tensor * idxs, uint32_t ikv, bool is_v) const;
@@ -450,6 +458,8 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
+            ggml_tensor ** k, ggml_tensor ** v) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
