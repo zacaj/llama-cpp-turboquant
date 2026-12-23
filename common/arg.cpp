@@ -924,10 +924,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --context-shift is not implemented with --kv-resident-tokens (the K-shift would rewrite only the resident pool, not the host KV store)\n");
     }
 
-    if (params.kv_stream && (params.n_ctx_checkpoints != 0 || params.cache_ram_mib != 0)) {
-        throw std::invalid_argument("error: context checkpoints and the prompt cache save KV state, which is not implemented with --kv-resident-tokens yet: pass --ctx-checkpoints 0 --cache-ram 0\n");
-    }
-
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }

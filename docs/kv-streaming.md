@@ -200,9 +200,7 @@ Hazards found while designing the map, for steps 3-4:
 Refusals while streaming (2026-12-18), each a TODO once the streaming itself is proven:
 - `--context-shift`: arg error (Qwen already reports "KV cache shifting is not supported", `get_can_shift()` is also
   false when streaming).
-- Context checkpoints / prompt cache / any `llama_state_seq_*`: `llama_kv_cache::state_write/read` throw, and the args
-  must be `--ctx-checkpoints 0 --cache-ram 0`. The fix is to serialize from the host store (authoritative) and write
-  restores to host + any resident slot.
+- Context checkpoints / prompt cache / any `llama_state_seq_*`: refused at first; implemented 2026-12-23, see below.
 
 ### Step 3 status (2026-12-23)
 
@@ -273,3 +271,28 @@ The server clears the cache after a request, so the verify compare also runs at 
 - Same at temperature 1.0 (fixed seeds, 600 tokens): identical text and acceptance (458/519) in all arms; 75.3 t/s
   without streaming, 79.2 at 20736, 64.3 at 4352 (one run each).
 - Parallel slots and the CUDA build untested.
+
+### State save/restore (2026-12-23)
+
+The refusals for checkpoints, the prompt cache and `llama_state_*` are gone.
+
+- Context checkpoints save with `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`, which writes nothing for an attention cache
+  without SWA, so they never touched the streamed K/V. The old guard sat above that early return.
+- Full saves (prompt cache, state files) serialize K/V from the host store, which holds every cell.
+- Restores write the host store only and `reset_map()` first: slots are never dirty, so dropping residency is enough
+  and pages load again on demand.
+- The `llama_state_*` entry points `synchronize()` first, since the host store is read and written directly.
+
+Test: QFN IQ3_XXS, MTP, ctx 40960, `--ctx-checkpoints 32 --cache-ram -1 --checkpoint-min-step 2000`, greedy. Four
+requests in one server (first; same context with another question; unrelated context; the first again from the
+prompt cache). Without streaming, 20736 and 4352 resident gave identical text and identical reused/read token
+counts. The verify hook found 0 differing rows at 20736 (209944 compared). At 4352 it logs nothing, because MTP
+verify steps don't fit the resolve there and everything is staged.
+
+| decode t/s | first | checkpoint | other | from cache |
+|---|---|---|---|---|
+| no streaming | 42.1 | 68.0 | 58.0 | 70.2 |
+| 20736 resident | 42.2 | 66.6 | 55.4 | 68.3 |
+| 4352 resident | 38.1 | 60.1 | 46.2 | 59.1 |
+
+Not tested: `llama_state_save_file` / slot save and restore endpoints (same code path), parallel slots.

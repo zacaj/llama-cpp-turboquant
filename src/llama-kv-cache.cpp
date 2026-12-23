@@ -2502,11 +2502,6 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    if (kv_stream_state) {
-        // the K/V tensors hold only the resident pool: the spilled pages are in the host store
-        throw std::runtime_error("saving KV state is not implemented with --kv-resident-tokens");
-    }
-
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2579,10 +2574,6 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (kv_stream_state) {
-        throw std::runtime_error("restoring KV state is not implemented with --kv-resident-tokens");
-    }
-
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 
@@ -2725,7 +2716,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            if (kv_stream_state) {
+                // the tensor holds only the resident pool: the host store has every cell (the context is synchronized)
+                const char * host = (const char *) kv_stream_state->host_k(map_layer_ids.at(il));
+                io.write(host + range.first * k_size_row, buf_size);
+            } else {
+                io.write_tensor(k, range.first * k_size_row, buf_size);
+            }
         }
     }
 
@@ -2752,7 +2749,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             for (const auto & range : cr.data) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
+                if (kv_stream_state) {
+                    // the tensor holds only the resident pool: the host store has every cell (the context is synchronized)
+                    const char * host = (const char *) kv_stream_state->host_v(map_layer_ids.at(il));
+                    io.write(host + range.first * v_size_row, buf_size);
+                } else {
+                    io.write_tensor(v, range.first * v_size_row, buf_size);
+                }
             }
         }
     } else {
@@ -2975,6 +2978,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
+    // the restore writes the host store only: every page has to be loaded again (slots are never dirty)
+    if (kv_stream_state) {
+        kv_stream_state->reset_map();
+    }
+
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t
     // contiguous cells yield a single run covering the whole block
@@ -3055,7 +3063,12 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            if (kv_stream_state) {
+                char * host = (char *) kv_stream_state->host_k(map_layer_ids.at(il));
+                io.read(host + (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            } else {
+                io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            }
         }
     }
 
@@ -3089,7 +3102,12 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             for (const auto & r : runs) {
-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+                if (kv_stream_state) {
+                    char * host = (char *) kv_stream_state->host_v(map_layer_ids.at(il));
+                    io.read(host + (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+                } else {
+                    io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+                }
             }
         }
     } else {
