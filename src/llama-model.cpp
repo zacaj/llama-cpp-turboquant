@@ -3079,6 +3079,13 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 }
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // streaming resolves the attended cells of a sparse (QSA) selection: a model without one cannot honour the flag
+    if (cparams.kv_stream && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+            (arch != LLM_ARCH_QWEN4EXP || hparams.indexer_head_size == 0)) {
+        throw std::runtime_error(format("--kv-resident-tokens: KV streaming is not supported by this model "
+                "(architecture %s has no sparse attention selection)", llm_arch_name(arch)));
+    }
+
     llama_memory_i * res;
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
@@ -3463,9 +3470,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 std::vector<llama_kv_stream::layer_info> stream_layer_infos;
                 uint32_t stream_pool_cells = 0;
                 bool stream_active = false;
-                if (cparams.kv_stream && cparams.kv_resident_size > 0) {
+                if (cparams.kv_stream && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                    // the draft context keeps its small cache resident (a static ring later, see docs/kv-streaming.md)
+                    LLAMA_LOG_INFO("%s: KV streaming: not applied to the MTP draft context\n", __func__);
+                } else if (cparams.kv_stream) {
+                    if (!cparams.flash_attn) {
+                        throw std::runtime_error("--kv-resident-tokens requires flash attention (-fa on)");
+                    }
+                    if (cparams.kv_resident_tokens == 0) {
+                        throw std::runtime_error("--kv-resident-tokens must be greater than 0");
+                    }
+
                     for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
-                        if (!hparams.has_kv(il)) continue;
+                        // the attention layers the hybrid cache holds, not the recurrent ones
+                        if (il >= hparams.n_layer() || hparams.is_recr(il) || !hparams.has_kv(il)) continue;
                         const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
                         const uint32_t n_embd_v_gqa = !cparams.flash_attn ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
                         stream_layer_infos.push_back({
@@ -3473,19 +3491,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         });
                     }
 
-                    stream_pool_cells = llama_kv_stream::pool_cells_for(
-                            cparams.kv_resident_size, stream_layer_infos);
+                    // a multiple of 256 like n_ctx, the graph pads the attended cell count to it
+                    stream_pool_cells = GGML_PAD(cparams.kv_resident_tokens, 256u);
 
-                    if (stream_pool_cells > 0 && stream_pool_cells < kv_size) {
-                        LLAMA_LOG_INFO("%s: KV streaming: reducing KV size from %u to %u cells (%.1f MiB resident)\n",
-                                __func__, kv_size, stream_pool_cells,
-                                cparams.kv_resident_size / (1024.0 * 1024.0));
+                    if (stream_pool_cells < kv_size) {
+                        LLAMA_LOG_INFO("%s: KV streaming: reducing KV size from %u to %u cells\n",
+                                __func__, kv_size, stream_pool_cells);
                         kv_size = stream_pool_cells;
                         stream_active = true;
-                    } else if (stream_pool_cells >= kv_size) {
-                        LLAMA_LOG_INFO("%s: KV streaming: resident budget fits full context, streaming not needed\n", __func__);
                     } else {
-                        LLAMA_LOG_WARN("%s: KV streaming: pool_cells = 0, disabling\n", __func__);
+                        LLAMA_LOG_INFO("%s: KV streaming: %u resident tokens cover the %u-token context, streaming not needed\n",
+                                __func__, stream_pool_cells, kv_size);
                     }
                 }
 
@@ -3730,10 +3746,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
                     if (kvc) {
                         kvc->set_kv_stream(std::make_unique<llama_kv_stream>(
-                                (uint32_t) stream_layer_infos.size(),
+                                cparams.n_ctx_seq,
                                 stream_pool_cells,
-                                stream_layer_infos,
-                                0));
+                                stream_layer_infos));
                     }
                 }
             }

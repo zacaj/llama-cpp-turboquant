@@ -278,6 +278,9 @@ public:
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
     void set_kv_stream(std::unique_ptr<llama_kv_stream> stream);
 
+    // cpy_k / cpy_v of a streamed cache: write the host store always and the slot if resident
+    ggml_tensor * cpy_stream(ggml_context * ctx, ggml_tensor * pool, ggml_tensor * cur, ggml_tensor * idxs, uint32_t ikv, bool is_v) const;
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;

@@ -673,7 +673,7 @@ struct common_params {
     size_t moe_cache_internal_reserve = 256ull * 1024 * 1024; // auto-fill: VRAM per GPU for llama's own use (device pool, graph instances), see --internal-reserve-mib
 
     bool   kv_stream           = false; // keep KV in host RAM, stream to GPU
-    size_t kv_resident_size    = 0;     // VRAM budget for resident KV pages (bytes)
+    uint32_t kv_resident_tokens = 0;    // context tokens whose KV stays in VRAM
     int32_t moe_borrow_ub = 0;         // ubatches over this many tokens borrow their compute buffer from the MoE cache, 0 = off
     bool   graph_slots    = false;     // a graph and compute buffer per small decode width
 

@@ -63,10 +63,42 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
-llama_kv_cache::~llama_kv_cache() = default;
+llama_kv_cache::~llama_kv_cache() {
+    // the fit pass builds no_alloc caches, whose tensors have no storage
+    if (!kv_stream_state || !getenv("LLAMA_KV_STREAM_VERIFY") || layers.empty() || !layers[0].k->buffer || !layers[0].k->data) {
+        return;
+    }
+    uint64_t diff = 0, used = 0, total = 0;
+    for (uint32_t il = 0; il < layers.size(); il++) {
+        for (bool is_v : { false, true }) {
+            ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
+            uint32_t n_diff = 0, n_used = 0;
+            kv_stream_state->compare(il, is_v, t, t->ne[1], n_diff, n_used);
+            diff  += n_diff;
+            used  += n_used;
+            total += t->ne[1];
+        }
+    }
+    LLAMA_LOG_WARN("%s: KV streaming verify: %llu rows compared, %llu written, %llu differ between host store and VRAM\n",
+            __func__, (unsigned long long) total, (unsigned long long) used, (unsigned long long) diff);
+}
 
 void llama_kv_cache::set_kv_stream(std::unique_ptr<llama_kv_stream> stream) {
+    // the write op addresses one stream of cells and finds layer il's host range by its index in this cache
+    if (n_stream != 1) {
+        throw std::runtime_error("--kv-resident-tokens: KV streaming needs a unified KV cache (--kv-unified) or a single sequence");
+    }
+    GGML_ASSERT(stream->get_n_layers() == layers.size());
     kv_stream_state = std::move(stream);
+}
+
+ggml_tensor * llama_kv_cache::cpy_stream(
+        ggml_context * ctx, ggml_tensor * pool, ggml_tensor * cur, ggml_tensor * idxs, uint32_t ikv, bool is_v) const {
+    // quantize to the cache type with the stock set_rows into a scratch tensor, then copy the rows to host and slot
+    const int64_t n = cur->ne[1];
+    ggml_tensor * seq  = ggml_cast(ctx, ggml_arange(ctx, 0, n, 1), GGML_TYPE_I32);
+    ggml_tensor * rows = ggml_set_rows(ctx, ggml_new_tensor_2d(ctx, pool->type, pool->ne[0], n), cur, seq);
+    return kv_stream_state->write(ctx, ikv, pool, rows, idxs, is_v);
 }
 
 llama_kv_cache::llama_kv_cache(
@@ -442,6 +474,13 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+    }
+
+    if (kv_stream_state) {
+        kv_stream_state->reset_map();
+        if (data) {
+            kv_stream_state->clear_host();
         }
     }
 }
@@ -1261,6 +1300,10 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
+    // K-shift (and cache reuse) rewrite K on the VRAM pool only: not implemented for the host KV store yet
+    if (kv_stream_state) {
+        return false;
+    }
     return true;
 }
 
@@ -1538,6 +1581,9 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
+    if (kv_stream_state) {
+        return cpy_stream(ctx, k, k_cur, k_idxs, ikv, false);
+    }
     return ggml_set_rows(ctx, k, k_cur, k_idxs);
 }
 
@@ -1571,6 +1617,10 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 
             // merge the buffer across all streams because the idxs are global
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+        }
+
+        if (kv_stream_state) {
+            return cpy_stream(ctx, v, v_cur, v_idxs, ikv, true);
         }
 
         return ggml_set_rows(ctx, v, v_cur, v_idxs);
@@ -2398,6 +2448,11 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (kv_stream_state) {
+        // the K/V tensors hold only the resident pool: the spilled pages are in the host store
+        throw std::runtime_error("saving KV state is not implemented with --kv-resident-tokens");
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2470,6 +2525,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (kv_stream_state) {
+        throw std::runtime_error("restoring KV state is not implemented with --kv-resident-tokens");
+    }
+
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 

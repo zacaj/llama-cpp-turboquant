@@ -920,12 +920,16 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.mmproj_use_gpu = params.mmproj_device != nullptr;
     }
 
-    if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
-        throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
+    if (params.kv_stream && params.ctx_shift) {
+        throw std::invalid_argument("error: --context-shift is not implemented with --kv-resident-tokens (the K-shift would rewrite only the resident pool, not the host KV store)\n");
     }
 
-    if (params.kv_stream && params.kv_resident_size == 0) {
-        throw std::invalid_argument("error: --kv-stream requires --kv-resident-mib\n");
+    if (params.kv_stream && (params.n_ctx_checkpoints != 0 || params.cache_ram_mib != 0)) {
+        throw std::invalid_argument("error: context checkpoints and the prompt cache save KV state, which is not implemented with --kv-resident-tokens yet: pass --ctx-checkpoints 0 --cache-ram 0\n");
+    }
+
+    if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
+        throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
     if (params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
@@ -2874,22 +2878,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
-        {"--kv-stream"},
-        "[EXPERIMENTAL] page the KV cache between pinned host RAM and a VRAM pool; requires --kv-resident-mib and -fa on",
-        [](common_params & params) {
-            params.kv_stream = true;
-        }
-    ).set_env("LLAMA_ARG_KV_STREAM"));
-    add_opt(common_arg(
-        {"--kv-resident-mib"}, "N",
-        "with --kv-stream: VRAM budget in MiB for resident KV pages (the rest streams from host RAM)",
+        {"--kv-resident-tokens"}, "N",
+        "[EXPERIMENTAL] stream the KV cache: keep N context tokens' worth of KV in VRAM, the rest lives in pinned host RAM and is\n"
+        "paged in on demand; needs -fa on, and a model with a sparse (QSA) attention selection, else loading fails",
         [](common_params & params, int value) {
             if (value <= 0) {
                 throw std::invalid_argument("invalid value");
             }
-            params.kv_resident_size = (size_t) value * 1024 * 1024;
+            params.kv_stream          = true;
+            params.kv_resident_tokens = (uint32_t) value;
         }
-    ).set_env("LLAMA_ARG_KV_RESIDENT_MIB"));
+    ).set_env("LLAMA_ARG_KV_RESIDENT_TOKENS"));
     add_opt(common_arg(
         {"--moe-borrow-ub"}, "N",
         "ubatches of more than N tokens get their own compute buffer, borrowed from the last groups of the MoE cache, which\n"

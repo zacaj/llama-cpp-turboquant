@@ -132,3 +132,88 @@ into llama.cpp, reusing the Phase 1 scaffolding:
 This is explicitly a bigger job than Phase 2 as written. The Phase 1 code
 (flags, `llama_kv_stream`, pool sizing, `set_kv_stream`) is kept and reused;
 only the gather path is replaced.
+
+## Phase 2 design (2026-12-15, decisions: in-graph ggml op, CUDA+HIP together)
+
+Findings from the tree that shape the port:
+
+- qwen4exp's QSA already hands attention a **per-group row list**: `build_qsa_sel`
+  (`src/models/qwen4exp.cpp`) -> `qsa_top_k_rows` -> `sel_rows` (I32 cell ids) ->
+  `ggml_flash_attn_ext(..., kv_rows)` -> K/V rows read through `kv_rows`
+  (`ggml-cuda/fattn-common.cuh`, `fattn.cu`). The resolve slots in between: the
+  op takes `sel_rows` (cell ids over the full context) and returns `slot_rows`
+  (row ids into the VRAM pool). Attention and the mask path stay unchanged.
+- Block membership (`pool_idxs`, `tail_idxs`) is computed on the host from the cell
+  allocator (`llama-memory-hybrid-idx.cpp` ~867), so cells of a logical block are
+  **not guaranteed contiguous/aligned**. Therefore the streaming **page is a fixed
+  aligned group of cells (`cell / PAGE_CELLS`, PAGE_CELLS = 4 = kpool)**, independent
+  of the logical block. Misaligned blocks touch <= 2 pages: correct, just slightly
+  more traffic. Resolve works on cell ids -> page ids.
+- Writers: `cpy_k`/`cpy_v` (set_rows via `k_idxs`/`v_idxs`) must write the host
+  copy always and the pool slot only if the page is resident (Strata's invariant:
+  slots never go stale, nothing to invalidate on rejected drafts / seq_rm / shift).
+- The indexer's raw+pooled key rows (`get_kpool_access`) are a separate, small
+  tensor and stay fully VRAM-resident (not streamed).
+
+Steps (each verifiable on its own):
+
+1. **Host store**: pinned + device-mapped (mmap, MADV_HUGEPAGE, mlock,
+   cudaHostRegister/hipHostRegister + `cudaHostGetDevicePointer`) authoritative copy
+   sized for the full `n_ctx`; cell allocator back to full `kv_size`; VRAM tensor =
+   pool. Writeback path replaced by the dual-write op (step 3).
+2. **Residency map** per layer (device): `page_table[n_pages]`, `slot_page`,
+   `slot_stamp`, `slot_ref`, `ctl` (epoch/hand/misses/overflow) as in Strata
+   `KvStreamMap`; reset on `clear`/`seq_rm`-to-0.
+3. **`GGML_OP_KV_STREAM_WRITE`**: set_rows to host copy (always) + slot (if resident).
+4. **`GGML_OP_KV_STREAM_RESOLVE`**: one block, CLOCK second-chance, never evict a
+   page used this call, claim misses (-1 -> -2), re-point table, then a copy kernel
+   reads misses zero-copy from the host pointer into slots; outputs `slot_rows`.
+   Floor for pool size = one ubatch's distinct pages (`n_group * (top_k + tail)`);
+   overflow flag -> hard error, not silent fallback (explicit settings must fail).
+5. **Prompt path**: ubatches that attend dense (no QSA selection) need a staging
+   buffer (`kv_stage_from_host` equivalent), opt-in next-layer prefetch later.
+6. **MTP drafter ring** (`block % n_slots`) separate from the target.
+7. Sizing: the pool is `--kv-resident-tokens` cells per layer; its bytes are accounted before MoE cache auto-fill (`borrow_probe`).
+
+CLI (2026-12-15): `--kv-stream` and `--kv-resident-mib` are replaced by one flag,
+`--kv-resident-tokens N` (env `LLAMA_ARG_KV_RESIDENT_TOKENS`): context tokens whose KV
+stays in VRAM; it implies streaming. Non-QSA models (anything but qwen4exp with an
+indexer) throw at `create_memory`, as does `-fa off`. The MTP draft context is exempt
+(resident until the ring lands).
+
+### Step 1-2 status (2026-12-18)
+
+Landed uncommitted: pinned+mapped host store (`llama_kv_stream`), per-layer residency map
+(one I32 tensor per layer in VRAM: page_table / slot_page / slot_stamp / slot_ref / miss_page /
+miss_slot / ctl, layout in `llama-kv-stream.h`), `reset_map()` on `llama_kv_cache::clear()`,
+pool rounded up to whole 4-cell pages. Verified on QFN IQ3_XXS: loads, map round-trips on device.
+Nothing reads the map yet.
+
+Hazards found while designing the map, for steps 3-4:
+- **K-shift / context shift** (`seq_add`/`seq_div`) rewrites K in place on the VRAM tensor only; the host
+  copy would go stale. Either hard-error `--context-shift` with streaming, or run the shift on the host store.
+- **State save/restore** (`llama_state_seq_*`, prompt-cache checkpoints) reads/writes the K/V tensors via
+  `ggml_backend_tensor_get/set`: must go through the host store, else it saves only the resident pool.
+- The slot invariant makes `seq_rm`/rejected drafts free, and also makes `clear()`'s reset optional
+  (it only drops residency + counters).
+
+Refusals while streaming (2026-12-18), each a TODO once the streaming itself is proven:
+- `--context-shift`: arg error (Qwen already reports "KV cache shifting is not supported", `get_can_shift()` is also
+  false when streaming).
+- Context checkpoints / prompt cache / any `llama_state_seq_*`: `llama_kv_cache::state_write/read` throw, and the args
+  must be `--ctx-checkpoints 0 --cache-ram 0`. The fix is to serialize from the host store (authoritative) and write
+  restores to host + any resident slot.
+
+### Step 3 status (2026-12-23)
+
+`cpy_k`/`cpy_v` of a streamed cache now end in `ggml_internal_kv_stream_write` (CUDA/HIP, `internal-ops.cu`): stock
+`set_rows` quantizes into a scratch tensor, the op copies the raw rows to the host store (always) and to the page's
+slot (if resident). Works for every KV type; costs one scratch tensor per K/V and gives up the RoPE-into-K-cache
+fusion. While the allocator is capped the map is the identity (page i = slot i); step 4 replaces that with the
+empty map and uncaps. The pool is rounded up to a multiple of 256 cells (graphs pad the attended count to it).
+
+`LLAMA_KV_STREAM_VERIFY=1` compares host store and VRAM tensors when the cache is destroyed. QFN IQ3_XXS, 2634-token
+prompt + 96 greedy tokens, ctx 8192, 4096 resident: text identical to non-streaming, 65304 rows written, 0 differ;
+decode 33.4 t/s both, prefill 362 -> 354 t/s. Not tested: CUDA build, MTP drafting, `--parallel > 1`.
+
+Streaming needs one KV stream (`--kv-unified` or one sequence), else it errors.

@@ -67,7 +67,7 @@ struct llama_cparams {
     bool   graph_slots;
 
     bool   kv_stream;
-    size_t kv_resident_size;
+    uint32_t kv_resident_tokens;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
