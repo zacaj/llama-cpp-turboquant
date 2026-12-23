@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+        // KV streaming: rows of the attention K/V tensors (the VRAM pool), 0 = one per cell
+                 uint32_t   attn_kv_rows = 0);
 
     ~llama_memory_hybrid() = default;
 

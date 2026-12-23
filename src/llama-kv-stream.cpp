@@ -153,6 +153,21 @@ ggml_tensor * llama_kv_stream::write(
     return res;
 }
 
+ggml_tensor * llama_kv_stream::stage(ggml_context * ctx, uint32_t il, ggml_tensor * pool, uint32_t n, bool is_v) const {
+    GGML_ASSERT(n <= m_n_cells);
+
+    // src0 only places the node on the pool's backend: the data comes from the host store. it runs after this ubatch's
+    // write because graph nodes execute in the order they were added
+    ggml_tensor * args[] = { pool };
+    ggml_tensor * res = ggml_custom_4d(ctx, pool->type, pool->ne[0], n, 1, 1,
+            args, 1, nullptr, 1, const_cast<char *>("ggml_internal_kv_stream_stage"));
+
+    void * host = is_v ? host_v(il) : host_k(il);
+    memcpy(res->op_params + GGML_INTERNAL_OP_PARAMS, &host, sizeof(host));
+
+    return res;
+}
+
 void llama_kv_stream::compare(uint32_t il, bool is_v, ggml_tensor * pool, uint32_t n, uint32_t & n_diff, uint32_t & n_used) const {
     const auto & li = m_layer_infos[il];
     const size_t row = is_v ? ggml_row_size(li.type_v, li.n_embd_v) : ggml_row_size(li.type_k, li.n_embd_k);

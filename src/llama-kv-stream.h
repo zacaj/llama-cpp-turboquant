@@ -67,6 +67,9 @@ struct llama_kv_stream {
     // `il` and, where the page is resident, into its slot of `pool`. the result aliases `pool`
     ggml_tensor * write(ggml_context * ctx, uint32_t il, ggml_tensor * pool, ggml_tensor * rows, ggml_tensor * cells, bool is_v) const;
 
+    // append to the graph: rows [0, n) of layer `il`'s host store, copied into a compute-buffer tensor of `pool`'s type
+    ggml_tensor * stage(ggml_context * ctx, uint32_t il, ggml_tensor * pool, uint32_t n, bool is_v) const;
+
     // debug (LLAMA_KV_STREAM_VERIFY=1): rows of [0, n) of the host store that differ from the VRAM tensor, and the
     // rows of the tensor that are not all zero
     void compare(uint32_t il, bool is_v, ggml_tensor * pool, uint32_t n, uint32_t & n_diff, uint32_t & n_used) const;

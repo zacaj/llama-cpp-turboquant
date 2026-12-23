@@ -73,7 +73,7 @@ llama_kv_cache::~llama_kv_cache() {
         for (bool is_v : { false, true }) {
             ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
             uint32_t n_diff = 0, n_used = 0;
-            kv_stream_state->compare(il, is_v, t, t->ne[1], n_diff, n_used);
+            kv_stream_state->compare(il, is_v, t, t->ne[1], n_diff, n_used); // the pool: the first cells
             diff  += n_diff;
             used  += n_used;
             total += t->ne[1];
@@ -119,7 +119,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                 uint32_t   n_rows) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -269,8 +270,10 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const uint32_t n_row = n_rows > 0 ? n_rows : kv_size;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_row, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, n_row, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -279,8 +282,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, n_row, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, n_row, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -1489,6 +1492,16 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
+    // streamed: cells below the pool size sit in the pool at their own row, beyond it the attended range is staged
+    if (kv_stream_state && n_kv > k->ne[1]) {
+        GGML_ASSERT(ns == 1);
+        ggml_tensor * staged = kv_stream_state->stage(ctx, ikv, k, n_kv, false);
+        return ggml_view_4d(ctx, staged,
+                hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, 1,
+                ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+                staged->nb[1], staged->nb[2], 0);
+    }
+
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
@@ -1509,6 +1522,15 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    if (kv_stream_state && n_kv > v->ne[1]) {
+        GGML_ASSERT(ns == 1 && !v_trans);
+        ggml_tensor * staged = kv_stream_state->stage(ctx, ikv, v, n_kv, true);
+        return ggml_view_4d(ctx, staged,
+                hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, 1,
+                ggml_row_size(v->type, hparams.n_embd_head_v(il)),
+                staged->nb[1], staged->nb[2], 0);
+    }
 
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]

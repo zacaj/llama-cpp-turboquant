@@ -119,7 +119,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // KV streaming: rows of the K/V tensors (the VRAM pool) when fewer than the cells, 0 = one row per cell
+                   uint32_t   n_rows = 0);
 
     ~llama_kv_cache();
 

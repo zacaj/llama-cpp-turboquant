@@ -3495,9 +3495,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     stream_pool_cells = GGML_PAD(cparams.kv_resident_tokens, 256u);
 
                     if (stream_pool_cells < kv_size) {
-                        LLAMA_LOG_INFO("%s: KV streaming: reducing KV size from %u to %u cells\n",
-                                __func__, kv_size, stream_pool_cells);
-                        kv_size = stream_pool_cells;
+                        LLAMA_LOG_INFO("%s: KV streaming: %u of %u cells of attention K/V in VRAM\n",
+                                __func__, stream_pool_cells, kv_size);
                         stream_active = true;
                     } else {
                         LLAMA_LOG_INFO("%s: KV streaming: %u resident tokens cover the %u-token context, streaming not needed\n",
@@ -3615,7 +3614,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* attn_kv_rows      */ stream_active ? stream_pool_cells : 0);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

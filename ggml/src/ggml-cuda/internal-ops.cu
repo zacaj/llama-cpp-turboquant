@@ -730,6 +730,20 @@ static void ggml_cuda_internal_kv_stream_write(ggml_backend_cuda_context & ctx, 
     }
 }
 
+// KV streaming stage (llama-kv-stream.h): the first dst rows of a layer's host store, by DMA, into dst. src0 only places
+// the node; the host pointer is in op_params from GGML_INTERNAL_OP_PARAMS
+static bool ggml_cuda_internal_kv_stream_stage_supported(const ggml_tensor * op) {
+    return op->src[0] != nullptr && op->src[0]->type == op->type;
+}
+
+static void ggml_cuda_internal_kv_stream_stage(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const void * host;
+    memcpy(&host, (const int32_t *) dst->op_params + GGML_INTERNAL_OP_PARAMS, sizeof(host));
+
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    CUDA_CHECK(cudaMemcpyAsync(dst->data, host, ggml_nbytes(dst), cudaMemcpyHostToDevice, ctx.stream()));
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -739,6 +753,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_kv_stream_write", ggml_cuda_internal_kv_stream_write_supported, ggml_cuda_internal_kv_stream_write },
+    { "ggml_internal_kv_stream_stage", ggml_cuda_internal_kv_stream_stage_supported, ggml_cuda_internal_kv_stream_stage },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },

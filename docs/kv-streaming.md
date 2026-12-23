@@ -217,3 +217,35 @@ prompt + 96 greedy tokens, ctx 8192, 4096 resident: text identical to non-stream
 decode 33.4 t/s both, prefill 362 -> 354 t/s. Not tested: CUDA build, MTP drafting, `--parallel > 1`.
 
 Streaming needs one KV stream (`--kv-unified` or one sequence), else it errors.
+
+### Step 4 sizing: prompt ubatches cannot go through resolve (2026-12-23)
+
+QFN: `indexer_top_k` 2048 = 512 blocks of 4 cells, + up to 3 tail cells. `sel_group` gives each token its own row
+list for decode (<= 8 tokens per seq) and one list per 8 tokens for prompts, holding the union of the group's picks.
+
+- 1 decode token: ~2,051 cells (~513 pages if blocks are page-aligned, up to ~2x if not).
+- 8 draft-verify tokens: up to ~16.4k cells worst case (Strata's `--kv-resident` floor).
+- 4096-token prompt ubatch: 512 lists of up to ~16k cells each; their union is effectively the whole context.
+
+So no small pool can hold a prompt ubatch's selection, and reading K/V zero-copy from the flash attention kernel would
+move GBs over PCIe per layer. Proposed split:
+
+- **4a, staging**: a graph op copies one layer's K and V, `[0, n_kv)`, from the host store into a compute-buffer
+  tensor; attention reads that with the cell ids unchanged (Strata's `kv_stage_from_host`). gallocr reuses the buffer
+  across layers, so VRAM = one layer's K/V (~1.1 KB/cell q8_0: ~220 MiB at 200k, against ~2.6 GiB resident). This
+  alone lifts the context cap. Decode through it copies every layer's whole KV per token, so it is slow there.
+- **4b, resolve**: CLOCK resolve into the pool for decode/draft ubatches only.
+
+Also found: Phase 1 shrinks the **indexer** key cache to the pool size too (`creating indexer KV cache, size = pool`).
+Uncapping must keep it at the full context; only the attention K/V tensors become the pool.
+
+### Step 4a status (2026-12-23): staging, context no longer capped
+
+The cell allocator (and the indexer cache) span the full context; only the attention K/V tensors are the pool
+(`n_rows` / `attn_kv_rows` through the kv cache and hybrid constructors). While `n_kv` <= pool rows attention views the
+pool as before; beyond that `ggml_internal_kv_stream_stage` DMAs `[0, n_kv)` of the layer from the host store into a
+compute-buffer tensor (decode and prompt alike until 4b).
+
+- 1024-cell pool, 2634-token prompt: greedy text identical to non-streaming.
+- code-25k (32.7k prompt), ctx 40960, 4096 resident: prefill 956 t/s (951 without streaming), decode 23.2 t/s (40.6):
+  the per-token whole-prefix copy that 4b removes. MoE cache 11.98 vs 11.58 GiB.
