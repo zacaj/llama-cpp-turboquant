@@ -1561,10 +1561,10 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
-        const slot_info & sinfo, ggml_tensor ** k, ggml_tensor ** v) const {
+        bool in_pages, const slot_info & sinfo, ggml_tensor ** k, ggml_tensor ** v) const {
     // prompts (a list per 8 tokens) attend to nearly everything: they are staged
     if (!kv_stream_state || n_group != 1 || sinfo.s0 != sinfo.s1 || v_trans ||
-            !kv_stream_state->can_resolve(cells->ne[1], hparams.indexer_top_k/hparams.indexer_kpool, hparams.indexer_kpool)) {
+            !kv_stream_state->can_resolve(cells->ne[1], hparams.indexer_top_k/hparams.indexer_kpool, hparams.indexer_kpool, in_pages)) {
         return nullptr;
     }
 
@@ -3368,8 +3368,8 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 }
 
 ggml_tensor * llama_kv_cache_context::resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
-        ggml_tensor ** k, ggml_tensor ** v) const {
-    return kv->resolve_kv(ctx, il, cells, n_group, sinfos[i_cur], k, v);
+        bool in_pages, ggml_tensor ** k, ggml_tensor ** v) const {
+    return kv->resolve_kv(ctx, il, cells, n_group, in_pages, sinfos[i_cur], k, v);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {

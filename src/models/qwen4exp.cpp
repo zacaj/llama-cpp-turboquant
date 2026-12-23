@@ -1,4 +1,6 @@
 #include "models.h"
+
+#include "../llama-kv-stream.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -808,6 +810,8 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
+        // decides whether a streamed KV cache can resolve the lists in place
+        res &= in_pages          == mctx->get_kpool_in_pages(llama_kv_stream::PAGE_CELLS);
 
         return res;
     }
@@ -848,6 +852,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    bool in_pages = false; // every indexer block's cells share one KV stream page
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -880,6 +885,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->in_pages = mctx_hyb->get_kpool_in_pages(llama_kv_stream::PAGE_CELLS);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1110,6 +1116,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel,
         ggml_tensor *             sel_rows,
         int64_t                   n_sel,
+        bool                      in_pages,
         float                     kq_scale,
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -1146,7 +1153,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * v = nullptr;
 
     // a streamed cache loads the listed cells into its VRAM pool and renames them to pool rows
-    ggml_tensor * rows = sel_rows ? mctx_cur->resolve_kv(ctx0, il, sel_rows, sel->ne[1]/sel_rows->ne[1], &k, &v) : nullptr;
+    ggml_tensor * rows = sel_rows ? mctx_cur->resolve_kv(ctx0, il, sel_rows, sel->ne[1]/sel_rows->ne[1], in_pages, &k, &v) : nullptr;
     if (!rows) {
         rows = sel_rows;
         k    = mctx_cur->get_k(ctx0, il);
@@ -1247,7 +1254,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, inp_kpool->in_pages, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,

@@ -767,6 +767,22 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
 
+bool llama_memory_hybrid_idx_context::get_kpool_in_pages(uint32_t page) const {
+    const uint32_t kpool = mem->get_kpool();
+
+    for (const auto & sq : mem->kpool_layout_get().seqs) {
+        for (const uint32_t j : sq.pools) {
+            for (uint32_t k = 1; k < kpool; ++k) {
+                if (sq.cells[j + k].second/page != sq.cells[j].second/page) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {

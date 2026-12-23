@@ -214,7 +214,7 @@ public:
 
     // streamed caches, one-token row lists that fit the pool: append the resolve op and set k / v to the pool views.
     // returns the lists as pool rows, or nullptr (use `cells` with get_k / get_v)
-    ggml_tensor * resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
+    ggml_tensor * resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group, bool in_pages,
             const slot_info & sinfo, ggml_tensor ** k, ggml_tensor ** v) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
@@ -458,7 +458,7 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group,
+    ggml_tensor * resolve_kv(ggml_context * ctx, int32_t il, ggml_tensor * cells, int64_t n_group, bool in_pages,
             ggml_tensor ** k, ggml_tensor ** v) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;

@@ -296,3 +296,20 @@ verify steps don't fit the resolve there and everything is staged.
 | 4352 resident | 38.1 | 60.1 | 46.2 | 59.1 |
 
 Not tested: `llama_state_save_file` / slot save and restore endpoints (same code path), parallel slots.
+
+### Tighter resolve fit check (2026-12-23)
+
+The resolve used to assume every picked 4-cell indexer block straddles two KV pages, so MTP's 5-token verify needed
+about 20700 resident cells. When every block's cells share one aligned page (the normal, unfragmented cache;
+`get_kpool_in_pages()`, checked on the host at graph build and part of graph reuse) it now budgets one page per block:
+about 10300 cells for 5 tokens. A fragmented cache falls back to the old figure (not exercised by any test).
+
+QFN IQ3_XXS, MTP, ctx 40960, greedy, 22711-token prompt, 300 tokens: identical text and acceptance (222/274).
+
+| resident | decode t/s | pages loaded (layer 0) | K/V pool |
+|---|---|---|---|
+| no streaming | 70.1 | - | - |
+| 16384 | 68.7 | 6192 | ~204 MiB |
+| 11008 | 68.6 | 11475 | ~137 MiB |
+
+Verify hook: 77 resolves, 0 differing rows. The checkpoint / prompt cache test also matched at 16384.
