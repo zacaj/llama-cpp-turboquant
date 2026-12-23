@@ -368,3 +368,26 @@ rows.
 | 11008 | 137 MiB | 12908 MiB | 85.6% | 55.0 | 812 | 259 / 64463 |
 
 Indexer cache measured at 163840: 255 (raw) + 65.7 (pooled) MiB. Step 2 would free the 255 MiB (~408 at 262144).
+
+### Overflow check (2026-12-23)
+
+A resolve that finds more pages than the pool holds raises a word in pinned host memory (and no longer leaves the
+page claimed, which kept it from ever loading again). `llama_context::synchronize()`, which runs before any output is
+read, aborts on it. Test hooks: `LLAMA_KV_STREAM_FORCE_RESOLVE=1` skips the fit check,
+`LLAMA_KV_STREAM_VERIFY=1` compares the pool with the host store.
+
+
+### Two server slots (2026-12-23)
+
+QFN MTP, `--parallel 2`, ctx 81920, two ~34.6K-token prompts, temp 0, one run per arm. Five requests (both at once,
+both again from cache with a new question, one alone) gave the same text at 16384 and 24576 resident as without
+streaming.
+
+| decode t/s | no streaming | 16384 | 24576 |
+|---|---|---|---|
+| second slot of the first pair (decoding beside the other) | 41.0 | 29.1 | 30.2 |
+| cached request beside the other slot's prompt | 83.1 | 47.2 | 47.9 |
+| one request alone | 86.4 | 80.6 | 85.6 |
+
+The slowdown with both slots busy is, we believe, staging: interleaved cells are unaligned, so MTP's lists don't fit
+the resolve at these sizes.

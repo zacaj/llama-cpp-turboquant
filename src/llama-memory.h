@@ -138,6 +138,9 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // abort if the last computes broke an invariant that would corrupt their results (call once synchronized)
+    virtual void check_computed() const {}
+
     //
     // ops
     //

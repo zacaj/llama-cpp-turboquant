@@ -29,7 +29,9 @@ llama_kv_stream::llama_kv_stream(
         m_off[il].v = cur;
         cur = align_up(cur + ggml_row_size(li.type_v, li.n_embd_v)*(size_t) n_cells, HUGE_PAGE);
     }
-    m_size = cur;
+    // one more word after the stores: the resolve kernels raise it on overflow
+    m_off_status = cur;
+    m_size = cur + HUGE_PAGE;
 
     // the first GPU backend that can map host memory for kernel access (a single device for now: the maps and the
     // pools of every layer are assumed to sit on it)
@@ -175,6 +177,8 @@ ggml_tensor * llama_kv_stream::resolve(
     memcpy(params + 0, &n_slots, sizeof(n_slots));
     memcpy(params + 1, &hk, sizeof(hk));
     memcpy(params + 3, &hv, sizeof(hv));
+    void * status = (char *) m_dev_base + m_off_status;
+    memcpy(params + 5, &status, sizeof(status));
 
     return res;
 }

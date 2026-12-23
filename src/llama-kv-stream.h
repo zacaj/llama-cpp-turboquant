@@ -75,6 +75,11 @@ struct llama_kv_stream {
     // else anywhere (sequences decoding together interleave their cells): then every cell can be its own page.
     // (the tensor is longer: padded to 256 with -1)
     bool can_resolve(int64_t n_groups, int64_t n_blocks, int64_t block, bool in_pages) const {
+        // test hook for the overflow check
+        static const bool force = getenv("LLAMA_KV_STREAM_FORCE_RESOLVE") != nullptr;
+        if (force) {
+            return true;
+        }
         const int64_t pages = n_blocks*(in_pages ? (block + PAGE_CELLS - 1)/PAGE_CELLS : block) + block;
         return n_groups*pages <= (int64_t) m_layout.n_slots;
     }
@@ -104,6 +109,10 @@ struct llama_kv_stream {
     };
     counters read_counters(uint32_t il) const;
 
+    // whether any resolve since the start found more pages than the pool holds (the rows of the pages left out were
+    // skipped by the attention). plain host memory: complete once the graph stream is synchronized
+    bool overflowed() const { return *(const volatile int32_t *) ((const char *) m_base + m_off_status) != 0; }
+
     uint32_t get_n_cells()    const { return m_n_cells; }
     uint32_t get_pool_cells() const { return m_pool_cells; }
     size_t   get_host_bytes() const { return m_size; }
@@ -129,6 +138,7 @@ private:
     void * m_base     = nullptr;
     void * m_dev_base = nullptr;
     size_t m_size     = 0;
+    size_t m_off_status = 0;
 
     void (*m_unpin)(void *) = nullptr;
 

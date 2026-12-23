@@ -760,6 +760,7 @@ struct kv_stream_map_ptrs {
     int32_t * miss_page;
     int32_t * miss_slot;
     int32_t * ctl; // epoch, hand, misses of this call, overflow, then u64 misses (4), lookups (6), calls (8)
+    int32_t * status; // pinned host word, set on overflow: the host checks it after each synchronize
     int32_t   n_slots;
 };
 
@@ -785,7 +786,9 @@ static __global__ void kv_stream_mark_kernel(kv_stream_map_ptrs m, const int32_t
             if (k < m.n_slots) {
                 m.miss_page[k] = page;
             } else {
-                m.ctl[3] = 1;
+                m.ctl[3]  = 1;
+                *m.status = 1;
+                m.page_table[page] = -1; // give up the claim, or the page is never loaded again
             }
         } else if (slot >= 0) {
             m.slot_stamp[slot] = epoch;
@@ -819,7 +822,8 @@ static __global__ void kv_stream_evict_kernel(kv_stream_map_ptrs m) {
         }
         m.miss_slot[i] = slot;
         if (slot < 0) {
-            m.ctl[3] = 1;
+            m.ctl[3]  = 1;
+            *m.status = 1;
             m.page_table[page] = -1;
             continue;
         }
@@ -900,6 +904,8 @@ static void ggml_cuda_internal_kv_stream_resolve(ggml_backend_cuda_context & ctx
     const uint32_t * host_v;
     memcpy(&host_k, params + 1, sizeof(host_k));
     memcpy(&host_v, params + 3, sizeof(host_v));
+    int32_t * status;
+    memcpy(&status, params + 5, sizeof(status));
 
     const int64_t n_pages = map->ne[0] - 5*(int64_t) n_slots - KV_CTL_INTS;
     int32_t * base = (int32_t *) map->data;
@@ -911,6 +917,7 @@ static void ggml_cuda_internal_kv_stream_resolve(ggml_backend_cuda_context & ctx
     m.miss_page  = m.slot_ref   + n_slots;
     m.miss_slot  = m.miss_page  + n_slots;
     m.ctl        = m.miss_slot  + n_slots;
+    m.status     = status;
     m.n_slots    = n_slots;
 
     const int64_t n  = ggml_nelements(cells);

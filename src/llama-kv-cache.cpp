@@ -1304,6 +1304,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 }
 
+void llama_kv_cache::check_computed() const {
+    if (kv_stream_state && kv_stream_state->overflowed()) {
+        // the fit check before a resolve is meant to rule this out: the last output missed part of its context
+        GGML_ABORT("KV streaming: the attended KV pages did not fit the %u-token VRAM pool (raise --kv-resident-tokens)",
+                kv_stream_state->get_pool_cells());
+    }
+}
+
 bool llama_kv_cache::get_can_shift() const {
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
