@@ -71,10 +71,11 @@ struct llama_kv_stream {
     ggml_tensor * stage(ggml_context * ctx, uint32_t il, ggml_tensor * pool, uint32_t n, bool is_v) const;
 
     // whether n_groups row lists are sure to fit the pool: one list holds n_blocks picked blocks of `block` cells and up
-    // to `block` tail cells. a block that does not sit in one page (`in_pages` false) can straddle one page more.
+    // to `block` tail cells. a block is `block` cells in sequence order, which sit in one page when `in_pages` is true,
+    // else anywhere (sequences decoding together interleave their cells): then every cell can be its own page.
     // (the tensor is longer: padded to 256 with -1)
     bool can_resolve(int64_t n_groups, int64_t n_blocks, int64_t block, bool in_pages) const {
-        const int64_t pages = n_blocks*((block + PAGE_CELLS - 1)/PAGE_CELLS + (in_pages ? 0 : 1)) + block;
+        const int64_t pages = n_blocks*(in_pages ? (block + PAGE_CELLS - 1)/PAGE_CELLS : block) + block;
         return n_groups*pages <= (int64_t) m_layout.n_slots;
     }
 

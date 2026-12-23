@@ -302,7 +302,7 @@ Not tested: `llama_state_save_file` / slot save and restore endpoints (same code
 The resolve used to assume every picked 4-cell indexer block straddles two KV pages, so MTP's 5-token verify needed
 about 20700 resident cells. When every block's cells share one aligned page (the normal, unfragmented cache;
 `get_kpool_in_pages()`, checked on the host at graph build and part of graph reuse) it now budgets one page per block:
-about 10300 cells for 5 tokens. A fragmented cache falls back to the old figure (not exercised by any test).
+about 10300 cells for 5 tokens. Otherwise see the fix below.
 
 QFN IQ3_XXS, MTP, ctx 40960, greedy, 22711-token prompt, 300 tokens: identical text and acceptance (222/274).
 
@@ -340,3 +340,17 @@ without streaming, and with 16384 resident match the previous commit exactly.
 Open: four slots with streaming differ from four slots without in 3 of 8 answers (capitalisation / bold), the same
 with and without this step. Unexplained: the concurrent test is timing sensitive (a non-streaming run also differed
 once), so it does not show whether streaming with several sequences is exact.
+
+### Unaligned blocks, several sequences (2026-12-23)
+
+Sequences decoding together interleave their cells, so a block (4 cells in sequence order) can span 4 pages, not 2:
+`can_resolve` now budgets one page per cell when blocks are unaligned (2052 pages per list). The old figure could have
+approved a resolve larger than the pool.
+
+Fixed-batch test (`llama-parallel`, deterministic batches, greedy), same responses as without streaming:
+- 2 sequences, ~22K cells, 16640 resident: 201 resolves, 9812 pages loaded, 0 differing rows.
+- 4 sequences, ~23K cells, 11008 resident, with and without a shared system prompt: nearly all staged.
+
+So the 3-of-8 difference in the server's four-slot test is most likely batch timing, not streaming. With 4 unaligned
+sequences a resolve needs ~33K resident cells; a bound from the actual cells would lower that.
+
