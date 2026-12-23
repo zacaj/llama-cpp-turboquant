@@ -264,5 +264,12 @@ The server clears the cache after a request, so the verify compare also runs at 
 - Greedy text identical to non-streaming (row lists on), 2.6k and 22.7k prompts; 0 differing rows.
 - code-25k, ctx 40960, 4352 resident: prefill 970 t/s, decode 35.1 (37.0 not streaming, 23.2 staging only); MoE cache
   +0.4 GiB; ~94 pages loaded per step per layer.
-- Open: row lists without streaming measured 37.0 vs 40.6 t/s dense mask (not yet A/B'd on one build). MTP, parallel
-  slots and the CUDA build untested.
+- Row lists on/off A/B on one build (no streaming, ABBA, `LLAMA_KV_ROWS_DISABLE=1`): decode 37.7/37.8 vs 37.4/37.1
+  t/s, prefill 970/961 vs 893/891: row lists are not slower, leave them on. The 40.6 t/s measured before PR #35400
+  did not reproduce with the dense mask on the later build (unexplained).
+- MTP (`draft-mtp`, n-max 4, p-min 0.5; 22.7k prompt, 300 greedy tokens, ctx 40960): output and acceptance
+  (222/274) identical to non-streaming; 68.4 t/s at 20736 resident (68.8 without), 56.7 at 4352 where verify steps
+  fall back to staging. The draft context's K/V stays resident.
+- Same at temperature 1.0 (fixed seeds, 600 tokens): identical text and acceptance (458/519) in all arms; 75.3 t/s
+  without streaming, 79.2 at 20736, 64.3 at 4352 (one run each).
+- Parallel slots and the CUDA build untested.
