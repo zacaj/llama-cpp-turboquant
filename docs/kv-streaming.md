@@ -313,3 +313,30 @@ QFN IQ3_XXS, MTP, ctx 40960, greedy, 22711-token prompt, 300 tokens: identical t
 | 11008 | 68.6 | 11475 | ~137 MiB |
 
 Verify hook: 77 resolves, 0 differing rows. The checkpoint / prompt cache test also matched at 16384.
+
+## Indexer cache (qwen4exp / glm5-next k-pool)
+
+Today each cell holds `raw key(s) | pooled key` in VRAM (q8_0, 272 B/cell/layer for QFN, ~816 MiB at 262144). The raw
+half is read only to pool a block; only one pooled slot in kpool is ever used.
+
+1. **Compact the pooled keys** (streaming or not): their own tensor per layer, one slot per block. The host keeps the
+   map "last cell of a block -> slot"; `set_input_kpool` passes slot numbers where it passed cell numbers. A slot lives
+   as long as its cell ends a block, the lifetime the pooled row had, so the re-pool rules are unchanged.
+   262144: ~510 MiB.
+2. **Raw keys in host RAM when streaming**: written through the KV stream write op, read back for the few blocks a
+   ubatch pools. 262144: ~102 MiB VRAM, ~400 MiB RAM.
+
+Checkpoints and the prompt cache serialize the raw keys only; a restore already stales the blocks, which re-pools them.
+
+### Step 1 status (2026-12-23)
+
+Done: `get_mem_pool()` (pooled keys, one slot per block, `kpool_` buffers), slot map in the k-pool layout.
+QFN at 40960: indexer cache 127.5 MiB -> 63.8 (raw) + 17.9 (pooled); extrapolated ~512 MiB at 262144.
+
+Tests (`--lazy-mode on` to keep the PLE table out of RAM): `test-llama-archs` qwen4exp + glm5-next pass; MTP, context
+checkpoints and prompt cache give the pre-change text with and without streaming; four concurrent slots match it
+without streaming, and with 16384 resident match the previous commit exactly.
+
+Open: four slots with streaming differ from four slots without in 3 of 8 answers (capitalisation / bold), the same
+with and without this step. Unexplained: the concurrent test is timing sensitive (a non-streaming run also differed
+once), so it does not show whether streaming with several sequences is exact.

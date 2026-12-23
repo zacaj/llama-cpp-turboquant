@@ -81,6 +81,9 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // k-pool indexers: the pooled keys, one row per pool (mem_idx holds the per-token keys only). else nullptr
+    llama_kv_cache * get_mem_pool() const { return mem_pool.get(); }
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -122,6 +125,10 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
+    // a kv cache used only for its buffers: "cells" are pool slots, assigned by the layout
+    llama_hparams hparams_pool;
+    const std::unique_ptr<llama_kv_cache> mem_pool;
+
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
@@ -145,7 +152,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * k_pool);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
