@@ -4125,6 +4125,31 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
 #endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
 }
 
+bool ggml_backend_cuda_register_host_mapped(void * buffer, size_t size, void ** dev_ptr) {
+    // unlike register_host_buffer: not read-only, and mapped, so kernels can write through the device pointer
+    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_ERROR("%s: failed to register %.2f MiB of mapped pinned memory: %s\n", __func__,
+                       size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        return false;
+    }
+    err = cudaHostGetDevicePointer(dev_ptr, buffer, 0);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_ERROR("%s: no device pointer for the registered range: %s\n", __func__, cudaGetErrorString(err));
+        (void)cudaHostUnregister(buffer);
+        return false;
+    }
+    return true;
+}
+
+void ggml_backend_cuda_unregister_host_mapped(void * buffer) {
+    // not gated by GGML_CUDA_REGISTER_HOST like unregister_host_buffer: register_host_mapped is not either
+    (void)cudaHostUnregister(buffer);
+    (void)cudaGetLastError();
+}
+
 void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     if (!ggml_cuda_register_host_enabled()) {
         return;
@@ -5075,6 +5100,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_register_host_mapped") == 0) {
+        return (void *)ggml_backend_cuda_register_host_mapped;
+    }
+    if (strcmp(name, "ggml_backend_unregister_host_mapped") == 0) {
+        return (void *)ggml_backend_cuda_unregister_host_mapped;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;

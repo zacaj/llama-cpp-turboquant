@@ -654,6 +654,82 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+// KV streaming dual write (llama-kv-stream.h): src0 the VRAM pool [n_row, n_slots*page], src1 rows in the pool's type
+// [n_row, n], src2 I32 or I64 cell ids [n] (as set_rows), src3 the I32 residency map (page -> slot first). Every row goes to the host store
+// (device pointer in op_params) and, when its page is resident, to its slot. dst aliases src0.
+// op_params from GGML_INTERNAL_OP_PARAMS: n_cells, page cells, host pointer (2 words)
+template <typename idx_t>
+static __global__ void kv_stream_write_kernel(
+        const uint32_t * __restrict__ rows,
+        uint32_t       * __restrict__ pool,
+        uint32_t       * __restrict__ host,
+        const idx_t    * __restrict__ cells,
+        const int32_t  * __restrict__ page_table,
+        const int64_t rows_stride, const int64_t pool_stride, const int64_t host_stride,
+        const int64_t n_words, const int32_t n_cells, const int32_t page_cells) {
+    const int64_t i    = blockIdx.x;
+    const int64_t cell = cells[i];
+    if (cell < 0 || cell >= n_cells) {
+        return;
+    }
+    const int32_t slot = page_table[cell/page_cells];
+
+    const uint32_t * src = rows + i*rows_stride;
+    uint32_t       * h   = host + cell*host_stride;
+    uint32_t       * p   = slot >= 0 ? pool + ((int64_t) slot*page_cells + cell%page_cells)*pool_stride : nullptr;
+
+    for (int64_t w = threadIdx.x; w < n_words; w += blockDim.x) {
+        const uint32_t x = src[w];
+        h[w] = x;
+        if (p) {
+            p[w] = x;
+        }
+    }
+}
+
+static bool ggml_cuda_internal_kv_stream_write_supported(const ggml_tensor * op) {
+    const ggml_tensor * pool = op->src[0];
+    const ggml_tensor * rows = op->src[1];
+    return pool != nullptr && rows != nullptr && op->src[2] != nullptr && op->src[3] != nullptr &&
+        pool->type == rows->type && pool->ne[0] == rows->ne[0] &&
+        (op->src[2]->type == GGML_TYPE_I32 || op->src[2]->type == GGML_TYPE_I64) && op->src[3]->type == GGML_TYPE_I32 &&
+        ggml_row_size(rows->type, rows->ne[0]) % 4 == 0;
+}
+
+static void ggml_cuda_internal_kv_stream_write(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * pool  = dst->src[0];
+    const ggml_tensor * rows  = dst->src[1];
+    const ggml_tensor * cells = dst->src[2];
+    const ggml_tensor * map   = dst->src[3];
+
+    const int32_t n_cells    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t page_cells = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    uint32_t * host;
+    memcpy(&host, (const int32_t *) dst->op_params + GGML_INTERNAL_OP_PARAMS + 2, sizeof(host));
+
+    const int64_t row_bytes = ggml_row_size(rows->type, rows->ne[0]);
+    const int64_t n         = ggml_nelements(cells);
+
+    GGML_ASSERT(rows->ne[1] == n);
+    GGML_ASSERT(rows->nb[1] % 4 == 0 && pool->nb[1] % 4 == 0);
+
+    const int block_size = 256;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(n, block_size, 0, ctx.stream());
+
+    const auto launch = [&](auto kernel, auto ids) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const uint32_t *) rows->data, (uint32_t *) pool->data, host,
+                ids, (const int32_t *) map->data,
+                (int64_t) (rows->nb[1]/4), (int64_t) (pool->nb[1]/4), row_bytes/4,
+                row_bytes/4, n_cells, page_cells);
+    };
+    if (cells->type == GGML_TYPE_I64) {
+        launch(kv_stream_write_kernel<int64_t>, (const int64_t *) cells->data);
+    } else {
+        launch(kv_stream_write_kernel<int32_t>, (const int32_t *) cells->data);
+    }
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -662,6 +738,7 @@ struct ggml_cuda_internal_op {
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+    { "ggml_internal_kv_stream_write", ggml_cuda_internal_kv_stream_write_supported, ggml_cuda_internal_kv_stream_write },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
