@@ -354,3 +354,17 @@ Fixed-batch test (`llama-parallel`, deterministic batches, greedy), same respons
 So the 3-of-8 difference in the server's four-slot test is most likely batch timing, not streaming. With 4 unaligned
 sequences a resolve needs ~33K resident cells; a bound from the actual cells would lower that.
 
+
+### Long context (2026-12-23)
+
+`bench.py run p125` (153739 prompt tokens, 600 max), QFN IQ3_XXS MTP, `--ctx-size 163840 --lazy-mode on`, temp 0,
+one run per arm. A second greedy request (321 output tokens) gave identical text in all three; verify hook 0 differing
+rows.
+
+| resident | attention K/V VRAM | MoE cache | expert hit | decode t/s | prefill t/s | resolves / pages loaded |
+|---|---|---|---|---|---|---|
+| no streaming | 2040 MiB | 11190 MiB | 83.1% | 52.5 | 827 | - |
+| 16384 | 204 MiB | 12844 MiB | 85.5% | 54.2 | 832 | 259 / 46338 |
+| 11008 | 137 MiB | 12908 MiB | 85.6% | 55.0 | 812 | 259 / 64463 |
+
+Indexer cache measured at 163840: 255 (raw) + 65.7 (pooled) MiB. Step 2 would free the 255 MiB (~408 at 262144).
